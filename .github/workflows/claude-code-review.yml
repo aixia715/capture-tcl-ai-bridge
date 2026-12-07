@@ -40,11 +40,13 @@ jobs:
         # (Tcl's own install target never touches the bare `tclsh` name).
         run: |
           sudo apt-get update
-          sudo apt-get install -y tcl
+          # ubuntu-latest (26.04) does not ship a linker-ready gcc. Tcl 8.4.20
+          # also needs the C89 dialect current gcc no longer defaults to.
+          sudo apt-get install -y tcl build-essential
           curl -fsSL https://prdownloads.sourceforge.net/tcl/tcl8.4.20-src.tar.gz -o /tmp/tcl8.4.20-src.tar.gz
           tar xzf /tmp/tcl8.4.20-src.tar.gz -C /tmp
           cd /tmp/tcl8.4.20/unix
-          ./configure --prefix=/usr/local
+          CFLAGS="-std=gnu89 -fcommon -Wno-implicit-function-declaration -Wno-int-conversion" ./configure --prefix=/usr/local
           make -j"$(nproc)"
           sudo make install
 
