@@ -11,6 +11,32 @@ import pytest
 import capture_mcp_server as mcp
 
 
+_EXPECTED_TOOL_NAMES = [
+    "capture_inspect_selection",
+    "capture_read_component_properties",
+    "capture_set_component_property",
+    "capture_read_bom",
+    "capture_set_bom",
+    "capture_extract_netlist",
+    "capture_trace_circuit",
+    "capture_build_subckt",
+    "capture_scan_patterns",
+    "capture_diff_netlists",
+    "capture_get_component_pins",
+    "capture_get_pin_net",
+    "capture_get_net_pins",
+    "capture_nogui_read_dsn_component_properties",
+    "capture_nogui_set_dsn_component_property",
+    "capture_offline_bom_read",
+    "capture_offline_bom_set",
+    "capture_offline_netlist",
+    "capture_offline_netlist_diff",
+    "capture_offline_trace",
+    "capture_offline_subckt",
+    "capture_offline_patterns",
+]
+
+
 def _hex(value: str) -> str:
     return value.encode("utf-8").hex()
 
@@ -417,16 +443,7 @@ def test_legacy_initialize_and_tool_listing(tmp_path):
     assert initialized["result"]["capabilities"] == {
         "tools": {"listChanged": False}
     }
-    assert [tool["name"] for tool in listed["result"]["tools"]] == [
-        "capture_inspect_selection",
-        "capture_read_component_properties",
-        "capture_set_component_property",
-        "capture_nogui_read_dsn_component_properties",
-        "capture_nogui_set_dsn_component_property",
-        "capture_get_component_pins",
-        "capture_get_pin_net",
-        "capture_get_net_pins",
-    ]
+    assert [tool["name"] for tool in listed["result"]["tools"]] == _EXPECTED_TOOL_NAMES
     assert "resultType" not in listed["result"]
 
 
@@ -455,16 +472,7 @@ def test_modern_discovery_and_tool_listing_include_required_envelope(tmp_path):
     assert listed["result"]["resultType"] == "complete"
     assert listed["result"]["cacheScope"] == "public"
     assert listed["result"]["_meta"][mcp.SERVER_INFO_META_KEY]["name"] == mcp.SERVER_NAME
-    assert [tool["name"] for tool in listed["result"]["tools"]] == [
-        "capture_inspect_selection",
-        "capture_read_component_properties",
-        "capture_set_component_property",
-        "capture_nogui_read_dsn_component_properties",
-        "capture_nogui_set_dsn_component_property",
-        "capture_get_component_pins",
-        "capture_get_pin_net",
-        "capture_get_net_pins",
-    ]
+    assert [tool["name"] for tool in listed["result"]["tools"]] == _EXPECTED_TOOL_NAMES
 
 
 def test_offline_tools_are_available_through_mcp_without_the_gui_bridge(tmp_path):
@@ -544,450 +552,6 @@ def test_offline_tools_are_available_through_mcp_without_the_gui_bridge(tmp_path
         "value": "Acme",
     }
     assert adapter.calls == [("read", read_arguments), ("set", set_arguments)]
-
-
-def test_offline_set_uses_staging_then_fresh_verification_before_publishing(
-    tmp_path,
-):
-    cadence_root = tmp_path / "Cadence" / "SPB_16.6"
-    tclsh = cadence_root / "tools" / "tcl84" / "bin" / "tclsh.exe"
-    dbo = cadence_root / "tools" / "capture" / "orDb_Dll_TCL.dll"
-    tclsh.parent.mkdir(parents=True)
-    dbo.parent.mkdir(parents=True)
-    tclsh.write_bytes(b"")
-    dbo.write_bytes(b"")
-    source = tmp_path / "source.DSN"
-    output = tmp_path / "changed.DSN"
-    source.write_bytes(b"original design bytes")
-    Path(f"{source}lck").write_bytes(b"Capture lock")
-    calls = []
-
-    read_raw = "\n".join(
-        [
-            "CAPTURE_MCP_META_V1\t1\t0",
-            _component_record(
-                [
-                    ("design", source.as_posix()),
-                    ("occurrence.refdes", "C5"),
-                    ("occurrence.path", "FNC-QQ/C5"),
-                    ("page_instance.page", "MAIN"),
-                    ("page_instance.object_id", "42"),
-                    ("property_present:Manufacturer", "1"),
-                    ("property_value:Manufacturer", "Acme"),
-                ]
-            ),
-        ]
-    )
-
-    def execute(actual_tclsh, script, timeout):
-        calls.append((actual_tclsh, script, timeout))
-        if len(calls) == 1:
-            return _set_record("C5", "FNC-QQ/C5", "Manufacturer", None, "Acme")
-        return read_raw
-
-    adapter = mcp.OfflineDesignAdapter(cadence_root=cadence_root, executor=execute)
-    server = mcp.CaptureMcpServer(
-        tmp_path / "missing-runtime.json", offline_adapter=adapter
-    )
-
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 22,
-            "method": "tools/call",
-            "params": {
-                "name": "capture_nogui_set_dsn_component_property",
-                "arguments": {
-                    "dsn_path": str(source),
-                    "output_path": str(output),
-                    "refdes": "C5",
-                    "path": "FNC-QQ/C5",
-                    "property_name": "Manufacturer",
-                    "value": "Acme",
-                },
-            },
-        }
-    )
-
-    result = response["result"]["structuredContent"]
-    assert result["before"] == {"present": False}
-    assert result["after"] == {"present": True, "value": "Acme"}
-    assert result["source_locked"] is True
-    assert result["output_path"] == output.resolve().as_posix()
-    assert output.read_bytes() == b"original design bytes"
-    assert len(calls) == 2
-    assert all(call[0] == tclsh for call in calls)
-    assert "SaveDesign" in calls[0][1]
-    assert "SaveDesign" not in calls[1][1]
-    assert not list(tmp_path.glob(".capture-ai-offline-*"))
-
-
-def test_offline_set_rejects_in_place_when_capture_lock_exists(tmp_path):
-    source = tmp_path / "locked.DSN"
-    source.write_bytes(b"original")
-    Path(f"{source}lck").write_bytes(b"lock")
-
-    cadence_root = tmp_path / "Cadence" / "SPB_16.6"
-    tclsh = cadence_root / "tools" / "tcl84" / "bin" / "tclsh.exe"
-    dbo = cadence_root / "tools" / "capture" / "orDb_Dll_TCL.dll"
-    tclsh.parent.mkdir(parents=True)
-    dbo.parent.mkdir(parents=True)
-    tclsh.write_bytes(b"")
-    dbo.write_bytes(b"")
-    calls = []
-    adapter = mcp.OfflineDesignAdapter(
-        cadence_root=cadence_root,
-        executor=lambda *args: calls.append(args),
-    )
-    server = mcp.CaptureMcpServer(tmp_path / "runtime.json", offline_adapter=adapter)
-
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 23,
-            "method": "tools/call",
-            "params": {
-                "name": "capture_nogui_set_dsn_component_property",
-                "arguments": {
-                    "dsn_path": str(source),
-                    "in_place": True,
-                    "refdes": "C5",
-                    "property_name": "Value",
-                    "value": "2uF",
-                },
-            },
-        }
-    )
-
-    assert response["result"]["isError"] is True
-    assert "DESIGN_LOCKED" in response["result"]["content"][0]["text"]
-    assert calls == []
-    assert source.read_bytes() == b"original"
-
-
-def test_offline_set_does_not_publish_failed_fresh_process_verification(tmp_path):
-    cadence_root = tmp_path / "Cadence" / "SPB_16.6"
-    tclsh = cadence_root / "tools" / "tcl84" / "bin" / "tclsh.exe"
-    dbo = cadence_root / "tools" / "capture" / "orDb_Dll_TCL.dll"
-    tclsh.parent.mkdir(parents=True)
-    dbo.parent.mkdir(parents=True)
-    tclsh.write_bytes(b"")
-    dbo.write_bytes(b"")
-    source = tmp_path / "source.DSN"
-    output = tmp_path / "must-not-exist.DSN"
-    source.write_bytes(b"original")
-    calls = []
-    stale_read = "\n".join(
-        [
-            "CAPTURE_MCP_META_V1\t1\t0",
-            _component_record(
-                [
-                    ("design", source.as_posix()),
-                    ("occurrence.refdes", "C5"),
-                    ("occurrence.path", "FNC-QQ/C5"),
-                    ("page_instance.page", "MAIN"),
-                    ("page_instance.object_id", "42"),
-                    ("property_present:Value", "1"),
-                    ("property_value:Value", "old"),
-                ]
-            ),
-        ]
-    )
-
-    def execute(actual_tclsh, script, timeout):
-        calls.append(script)
-        if len(calls) == 1:
-            return _set_record("C5", "FNC-QQ/C5", "Value", "old", "new")
-        return stale_read
-
-    adapter = mcp.OfflineDesignAdapter(cadence_root=cadence_root, executor=execute)
-    server = mcp.CaptureMcpServer(tmp_path / "runtime.json", offline_adapter=adapter)
-
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 24,
-            "method": "tools/call",
-            "params": {
-                "name": "capture_nogui_set_dsn_component_property",
-                "arguments": {
-                    "dsn_path": str(source),
-                    "output_path": str(output),
-                    "refdes": "C5",
-                    "path": "FNC-QQ/C5",
-                    "property_name": "Value",
-                    "value": "new",
-                },
-            },
-        }
-    )
-
-    assert response["result"]["isError"] is True
-    assert "PROPERTY_PERSISTENCE_FAILED" in response["result"]["content"][0]["text"]
-    assert not output.exists()
-    assert source.read_bytes() == b"original"
-    assert not list(tmp_path.glob(".capture-ai-offline-*"))
-
-
-def test_offline_output_does_not_overwrite_a_concurrently_created_destination(
-    monkeypatch, tmp_path
-):
-    cadence_root = tmp_path / "Cadence" / "SPB_16.6"
-    tclsh = cadence_root / "tools" / "tcl84" / "bin" / "tclsh.exe"
-    dbo = cadence_root / "tools" / "capture" / "orDb_Dll_TCL.dll"
-    tclsh.parent.mkdir(parents=True)
-    dbo.parent.mkdir(parents=True)
-    tclsh.write_bytes(b"")
-    dbo.write_bytes(b"")
-    source = tmp_path / "source.DSN"
-    output = tmp_path / "raced.DSN"
-    source.write_bytes(b"original")
-    calls = []
-    read_raw = "\n".join(
-        [
-            "CAPTURE_MCP_META_V1\t1\t0",
-            _component_record(
-                [
-                    ("design", source.as_posix()),
-                    ("occurrence.refdes", "C5"),
-                    ("occurrence.path", "C5"),
-                    ("page_instance.page", "MAIN"),
-                    ("page_instance.object_id", "42"),
-                    ("property_present:Value", "1"),
-                    ("property_value:Value", "new"),
-                ]
-            ),
-        ]
-    )
-
-    def execute(actual_tclsh, script, timeout):
-        calls.append(script)
-        if len(calls) == 1:
-            return _set_record("C5", "C5", "Value", "old", "new")
-        return read_raw
-
-    original_link = mcp.os.link
-
-    def race_link(source_path, destination_path):
-        Path(destination_path).write_bytes(b"concurrent owner")
-        return original_link(source_path, destination_path)
-
-    monkeypatch.setattr(mcp.os, "link", race_link)
-    adapter = mcp.OfflineDesignAdapter(cadence_root=cadence_root, executor=execute)
-    server = mcp.CaptureMcpServer(tmp_path / "runtime.json", offline_adapter=adapter)
-
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 25,
-            "method": "tools/call",
-            "params": {
-                "name": "capture_nogui_set_dsn_component_property",
-                "arguments": {
-                    "dsn_path": str(source),
-                    "output_path": str(output),
-                    "refdes": "C5",
-                    "property_name": "Value",
-                    "value": "new",
-                },
-            },
-        }
-    )
-
-    assert response["result"]["isError"] is True
-    assert output.read_bytes() == b"concurrent owner"
-
-
-def test_offline_output_rejects_a_source_change_during_verification(tmp_path):
-    cadence_root = tmp_path / "Cadence" / "SPB_16.6"
-    tclsh = cadence_root / "tools" / "tcl84" / "bin" / "tclsh.exe"
-    dbo = cadence_root / "tools" / "capture" / "orDb_Dll_TCL.dll"
-    tclsh.parent.mkdir(parents=True)
-    dbo.parent.mkdir(parents=True)
-    tclsh.write_bytes(b"")
-    dbo.write_bytes(b"")
-    source = tmp_path / "source.DSN"
-    output = tmp_path / "changed.DSN"
-    source.write_bytes(b"original")
-    calls = []
-    read_raw = "\n".join(
-        [
-            "CAPTURE_MCP_META_V1\t1\t0",
-            _component_record(
-                [
-                    ("design", source.as_posix()),
-                    ("occurrence.refdes", "C5"),
-                    ("occurrence.path", "C5"),
-                    ("page_instance.page", "MAIN"),
-                    ("page_instance.object_id", "42"),
-                    ("property_present:Value", "1"),
-                    ("property_value:Value", "new"),
-                ]
-            ),
-        ]
-    )
-
-    def execute(actual_tclsh, script, timeout):
-        calls.append(script)
-        if len(calls) == 1:
-            return _set_record("C5", "C5", "Value", "old", "new")
-        source.write_bytes(b"concurrent update")
-        return read_raw
-
-    adapter = mcp.OfflineDesignAdapter(cadence_root=cadence_root, executor=execute)
-    server = mcp.CaptureMcpServer(tmp_path / "runtime.json", offline_adapter=adapter)
-
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 26,
-            "method": "tools/call",
-            "params": {
-                "name": "capture_nogui_set_dsn_component_property",
-                "arguments": {
-                    "dsn_path": str(source),
-                    "output_path": str(output),
-                    "refdes": "C5",
-                    "property_name": "Value",
-                    "value": "new",
-                },
-            },
-        }
-    )
-
-    assert response["result"]["isError"] is True
-    assert "source DSN changed" in response["result"]["content"][0]["text"]
-    assert source.read_bytes() == b"concurrent update"
-    assert not output.exists()
-
-
-def test_offline_in_place_restores_original_when_backup_cleanup_fails(
-    monkeypatch, tmp_path
-):
-    cadence_root = tmp_path / "Cadence" / "SPB_16.6"
-    tclsh = cadence_root / "tools" / "tcl84" / "bin" / "tclsh.exe"
-    dbo = cadence_root / "tools" / "capture" / "orDb_Dll_TCL.dll"
-    tclsh.parent.mkdir(parents=True)
-    dbo.parent.mkdir(parents=True)
-    tclsh.write_bytes(b"")
-    dbo.write_bytes(b"")
-    source = tmp_path / "source.DSN"
-    source.write_bytes(b"original")
-    calls = []
-    read_raw = "\n".join(
-        [
-            "CAPTURE_MCP_META_V1\t1\t0",
-            _component_record(
-                [
-                    ("design", source.as_posix()),
-                    ("occurrence.refdes", "C5"),
-                    ("occurrence.path", "C5"),
-                    ("page_instance.page", "MAIN"),
-                    ("page_instance.object_id", "42"),
-                    ("property_present:Value", "1"),
-                    ("property_value:Value", "new"),
-                ]
-            ),
-        ]
-    )
-
-    def execute(actual_tclsh, script, timeout):
-        calls.append(script)
-        if len(calls) == 1:
-            staging = next(tmp_path.glob(".capture-ai-offline-*/working.DSN"))
-            staging.write_bytes(b"verified changed design")
-            return _set_record("C5", "C5", "Value", "old", "new")
-        return read_raw
-
-    original_unlink = Path.unlink
-
-    def fail_backup_unlink(path, *args, **kwargs):
-        if "capture-ai-backup" in path.name:
-            raise PermissionError("injected backup cleanup failure")
-        return original_unlink(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "unlink", fail_backup_unlink)
-    adapter = mcp.OfflineDesignAdapter(cadence_root=cadence_root, executor=execute)
-    server = mcp.CaptureMcpServer(tmp_path / "runtime.json", offline_adapter=adapter)
-
-    response = server.handle(
-        {
-            "jsonrpc": "2.0",
-            "id": 27,
-            "method": "tools/call",
-            "params": {
-                "name": "capture_nogui_set_dsn_component_property",
-                "arguments": {
-                    "dsn_path": str(source),
-                    "in_place": True,
-                    "refdes": "C5",
-                    "property_name": "Value",
-                    "value": "new",
-                },
-            },
-        }
-    )
-
-    assert response["result"]["isError"] is True
-    assert "original was restored" in response["result"]["content"][0]["text"]
-    assert source.read_bytes() == b"original"
-    assert not list(tmp_path.glob(".*.capture-ai-backup-*.DSN"))
-
-
-def test_offline_child_environment_recovers_persistent_license_settings(monkeypatch):
-    monkeypatch.delenv("CDS_LIC_FILE", raising=False)
-    monkeypatch.delenv("LM_LICENSE_FILE", raising=False)
-    persistent = {
-        "CDS_LIC_FILE": r"C:\Cadence\LicenseManager\license.dat",
-        "LM_LICENSE_FILE": None,
-    }
-    monkeypatch.setattr(
-        mcp,
-        "_persistent_windows_environment",
-        lambda name: persistent[name],
-    )
-
-    environment = mcp._offline_child_environment()
-
-    assert environment["CDS_LIC_FILE"] == persistent["CDS_LIC_FILE"]
-    assert "LM_LICENSE_FILE" not in environment
-
-
-def test_offline_child_environment_preserves_inherited_license_settings(monkeypatch):
-    monkeypatch.setenv("CDS_LIC_FILE", "5280@license.example")
-    queried = []
-    monkeypatch.setattr(
-        mcp,
-        "_persistent_windows_environment",
-        lambda name: queried.append(name) or None,
-    )
-
-    environment = mcp._offline_child_environment()
-
-    assert environment["CDS_LIC_FILE"] == "5280@license.example"
-    assert "CDS_LIC_FILE" not in queried
-
-
-def test_offline_cadence_discovery_rejects_cds_root_from_working_directory(
-    monkeypatch, tmp_path
-):
-    planted = tmp_path / "cds_root.bat"
-    planted.write_text("@exit /b 99\n", encoding="ascii")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.delenv("CAPTURE_CADENCE_ROOT", raising=False)
-    monkeypatch.setattr(mcp.shutil, "which", lambda name: str(planted))
-    monkeypatch.setattr(
-        mcp.subprocess,
-        "run",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("a working-directory cds_root must never execute")
-        ),
-    )
-
-    adapter = mcp.OfflineDesignAdapter()
-
-    with pytest.raises(mcp.ToolExecutionError, match="configure --cadence-root"):
-        adapter._cadence_paths()
 
 
 def test_selection_tool_schema_exposes_only_bounded_read_options():

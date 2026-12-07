@@ -26,6 +26,11 @@ UNINSTALL = ROOT / "uninstall.ps1"
 SERVER_NAME = "capture_tcl_bridge_server.py"
 CLI_NAME = "capture_tcl_cli.py"
 MCP_NAME = "capture_mcp_server.py"
+VENDOR_PY = (
+    "capture_dsn_vendor.py",
+    "capture_dsn_active.py",
+    "capture_dsn_offline.py",
+)
 TCL_NAME = "captureAiBridge.tcl"
 AUTOSTART_NAME = "captureAiBridgeAutoStart.tcl"
 
@@ -91,8 +96,14 @@ def sandbox(tmp_path: Path) -> SimpleNamespace:
     # Exercise release installation independently of the developer checkout.
     box.source = tmp_path / "release"
     box.source.mkdir()
-    for name in ("install.ps1", SERVER_NAME, CLI_NAME, MCP_NAME, TCL_NAME):
+    for name in ("install.ps1", SERVER_NAME, CLI_NAME, MCP_NAME, TCL_NAME, *VENDOR_PY):
         shutil.copyfile(ROOT / name, box.source / name)
+    vendor = ROOT / "vendor" / "capture-dsn-cli"
+    shutil.copytree(
+        vendor,
+        box.source / "vendor" / "capture-dsn-cli",
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
+    )
     box.install = box.source / "install.ps1"
     box.runtime_source = tmp_path / "bundled-runtime"
     (box.runtime_source / "Lib" / "site-packages" / "fastapi").mkdir(parents=True)

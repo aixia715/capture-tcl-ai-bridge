@@ -15,7 +15,7 @@ import urllib.request
 
 
 SERVICE = "capture-tcl-bridge"
-SOFTWARE_VERSION = "0.1.0-beta.7"
+SOFTWARE_VERSION = "0.1.0-beta.8"
 PROTOCOL_VERSION = 1
 REQUEST_TIMEOUT_SECONDS = 35
 RUNTIME_FILENAME = "capture_tcl_bridge.json"
@@ -389,10 +389,71 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def execute_bridge_script(runtime_file: Path, script: str) -> str:
+    """Run one script on the bridge and return its Tcl result.
+
+    Active Design commands use this so they share the authenticated HTTP
+    channel instead of growing a second protocol.
+    """
+
+    from capture_dsn_active import CaptureDsnError
+
+    try:
+        descriptor = load_descriptor(runtime_file)
+        result = request_json(descriptor, "POST", "/v1/execute", {"script": script})
+        _validate_completed_result(result)
+    except BridgeClientError as error:
+        raise CaptureDsnError(str(error)) from error
+    if any(
+        result[field]
+        for field in ("resultTruncated", "stdoutTruncated", "stderrTruncated")
+    ):
+        raise CaptureDsnError("Capture truncated the operation result; narrow the request.")
+    if not result["ok"]:
+        message = result["result"].strip() or "Capture Tcl operation failed."
+        if result["errorInfo"] and result["errorInfo"].strip() != message:
+            message = f"{message}\n{result['errorInfo'].strip()}"
+        token = descriptor.get("token", "")
+        if isinstance(token, str) and token:
+            message = message.replace(token, "[redacted]")
+        raise CaptureDsnError(message)
+    if type(result["result"]) is not str:
+        raise CaptureDsnError("Capture returned a non-text result.")
+    return result["result"]
+
+
+def _runtime_file_from_argv(argv: list[str]) -> Path:
+    if "--runtime-file" in argv:
+        index = argv.index("--runtime-file")
+        if index + 1 >= len(argv):
+            print("Bridge error: --runtime-file requires a path.", file=sys.stderr)
+            raise SystemExit(2)
+        return Path(argv[index + 1])
+    return default_runtime_file()
+
+
 def main(argv: list[str] | None = None) -> int:
     _configure_standard_streams()
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw and raw[0] in {
+        "bom-read",
+        "bom-set",
+        "netlist",
+        "trace",
+        "subckt",
+        "patterns",
+        "diff",
+    }:
+        from capture_dsn_active import run_active_cli
+
+        runtime_file = _runtime_file_from_argv(raw)
+
+        def execute(script: str) -> str:
+            return execute_bridge_script(runtime_file, script)
+
+        return run_active_cli(raw, execute)
     parser = build_parser()
-    arguments = parser.parse_args(argv)
+    arguments = parser.parse_args(raw)
 
     if arguments.action == "status":
         if arguments.command is not None or arguments.file is not None:

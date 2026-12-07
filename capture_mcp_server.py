@@ -1,33 +1,29 @@
 """MCP stdio server for inspecting OrCAD Capture and changing part properties.
 
 The server intentionally exposes a narrow, typed surface instead of arbitrary Tcl.
-Active Design operations use the authenticated localhost bridge; Offline Design
-operations use isolated Cadence DBO processes.
+Active Design operations use the authenticated localhost bridge. Offline Design
+operations call the vendored capture-dsn-cli, which runs SPB 17.4 natively on
+Windows. Neither surface accepts an arbitrary Tcl script.
 """
 
 from __future__ import annotations
 
 import argparse
-import ctypes
-from ctypes import wintypes
-import hashlib
 import json
 import math
-import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
-import tempfile
-import time
 from typing import Any, BinaryIO
-import uuid
 
-try:
-    import winreg
-except ImportError:  # pragma: no cover - this project runs on Windows
-    winreg = None
-
+from capture_dsn_active import (
+    ActiveDesignClient,
+    CaptureDsnError as ActiveCaptureDsnError,
+    load_netlist_document,
+    resolve_trace_request,
+    trace_request_from_arguments,
+)
+from capture_dsn_offline import CaptureDsnError as OfflineCaptureDsnError
+from capture_dsn_offline import OfflineDesignAdapter
 from capture_tcl_cli import (
     BridgeClientError,
     SOFTWARE_VERSION,
@@ -54,7 +50,6 @@ MAX_PROPERTY_VALUE_LENGTH = 64 * 1024
 MAX_PROPERTIES_PER_READ = 32
 MAX_RESULTS = 5000
 MAX_SELECTION_RESULTS = 1000
-MAX_OFFLINE_OUTPUT_BYTES = 16 * 1024 * 1024
 SERVER_INFO_META_KEY = "io.modelcontextprotocol/serverInfo"
 PROTOCOL_VERSION_META_KEY = "io.modelcontextprotocol/protocolVersion"
 
@@ -1254,6 +1249,25 @@ def _validate_arguments_object(arguments: Any) -> dict[str, Any]:
     return arguments
 
 
+def _reject_unknown(values: dict[str, Any], allowed: set[str]) -> None:
+    unknown = sorted(set(values) - allowed)
+    if unknown:
+        raise InvalidToolArguments(f"Unknown argument(s): {', '.join(unknown)}.")
+
+
+def _string_list(value: Any, name: str) -> list[str] | None:
+    if value is None:
+        return None
+    if type(value) is not list or not value:
+        raise InvalidToolArguments(f"{name} must be a nonempty array of strings.")
+    items: list[str] = []
+    for index, item in enumerate(value):
+        text = _string_argument({f"{name}[{index}]": item}, f"{name}[{index}]", required=True)
+        assert text is not None
+        items.append(text)
+    return items
+
+
 def _property_names(arguments: dict[str, Any]) -> list[str]:
     raw_names = arguments.get("property_names", list(DEFAULT_PROPERTIES))
     if type(raw_names) is not list or not raw_names:
@@ -1307,6 +1321,21 @@ def read_component_properties(runtime_file: Path, arguments: Any) -> dict[str, A
     return _parse_read_result(raw, property_names)
 
 
+def _property_value_argument(arguments: dict[str, Any]) -> str:
+    if "value" not in arguments or type(arguments["value"]) is not str:
+        raise InvalidToolArguments("value must be a string.")
+    value = arguments["value"]
+    try:
+        encoded = value.encode("utf-8", errors="strict")
+    except UnicodeError as error:
+        raise InvalidToolArguments("value must be valid UTF-8 text.") from error
+    if b"\x00" in encoded:
+        raise InvalidToolArguments("value must not contain a NUL character.")
+    if len(value) > MAX_PROPERTY_VALUE_LENGTH:
+        raise InvalidToolArguments("value is too long.")
+    return value
+
+
 def set_component_property(runtime_file: Path, arguments: Any) -> dict[str, Any]:
     values = _validate_arguments_object(arguments)
     allowed = {"refdes", "path", "property_name", "value"}
@@ -1343,694 +1372,6 @@ def inspect_selection(runtime_file: Path, arguments: Any) -> dict[str, Any]:
     script = build_inspect_selection_script(property_names, max_results)
     raw = _execute_capture_script(runtime_file, script)
     return _parse_selection_result(raw, property_names)
-
-
-_TCL84_OFFLINE_SHIMS = r"""
-if {[llength [info commands ::lassign]] == 0} {
-    proc ::lassign {values args} {
-        set index 0
-        foreach name $args {
-            uplevel 1 [list set $name [lindex $values $index]]
-            incr index
-        }
-        return [lrange $values $index end]
-    }
-}
-
-if {[llength [info commands ::try]] == 0} {
-    proc ::try {body keyword finallyScript} {
-        if {$keyword ne {finally}} {
-            error {the offline Tcl 8.4 try shim supports only: try BODY finally SCRIPT}
-        }
-        set code [catch {uplevel 1 $body} result]
-        set savedInfo $::errorInfo
-        set savedCode $::errorCode
-        set finallyCode [catch {uplevel 1 $finallyScript} finallyResult]
-        if {$finallyCode != 0} {
-            return -code $finallyCode $finallyResult
-        }
-        if {$code == 1} {
-            return -code error -errorinfo $savedInfo -errorcode $savedCode $result
-        }
-        return -code $code $result
-    }
-}
-"""
-
-
-def _build_offline_script(
-    cadence_root: Path, design_path: Path, operation_script: str, *, save: bool
-) -> str:
-    save_script = ""
-    if save:
-        save_script = r"""
-    set _captureOfflineSaveStatus [$_captureOfflineSession SaveDesign $_captureOfflineDesign]
-    if {[$_captureOfflineSaveStatus OK] != 1} {
-        set _captureOfflineMessage [_captureOfflineStatusMessage $_captureOfflineSaveStatus]
-        set _captureOfflineCode [$_captureOfflineSaveStatus Code]
-        $_captureOfflineSaveStatus -delete
-        error "DBO_CALL_FAILED: SaveDesign: $_captureOfflineMessage (code $_captureOfflineCode)"
-    }
-    $_captureOfflineSaveStatus -delete
-"""
-    return (
-        _TCL84_OFFLINE_SHIMS
-        + rf"""
-catch {{fconfigure stdout -encoding utf-8}}
-catch {{fconfigure stderr -encoding utf-8}}
-
-proc _captureOfflineDecode {{hexValue}} {{
-    return [encoding convertfrom utf-8 [binary format H* $hexValue]]
-}}
-
-proc _captureOfflineStatusMessage {{status}} {{
-    set message [DboTclHelper_sMakeCString]
-    $status Message $message
-    return [DboTclHelper_sGetConstCharPtr $message]
-}}
-
-set _captureOfflineRoot [_captureOfflineDecode {{{_utf8_hex(cadence_root.as_posix())}}}]
-set _captureOfflinePath [_captureOfflineDecode {{{_utf8_hex(design_path.as_posix())}}}]
-set _captureOfflineOperation [_captureOfflineDecode {{{_utf8_hex(operation_script)}}}]
-set _captureOfflineState {{}}
-set _captureOfflineSession {{}}
-set _captureOfflineDesign NULL
-set _captureOfflineResult {{}}
-
-set _captureOfflineResultCode [catch {{
-    if {{[info patchlevel] ne {{8.4.15}}}} {{
-        error "UNSUPPORTED_CADENCE_TCL: Offline Design tools require SPB 16.6 Tcl 8.4.15; found [info patchlevel]"
-    }}
-    load [file normalize [file join $_captureOfflineRoot tools capture orDb_Dll_TCL]] DboTclWriteBasic
-    set _captureOfflineState [DboState]
-    set _captureOfflineSession [DboTclHelper_sCreateSession]
-    set _captureOfflinePathC [DboTclHelper_sMakeCString $_captureOfflinePath]
-    set _captureOfflineDesign [$_captureOfflineSession GetDesignAndSchematics $_captureOfflinePathC $_captureOfflineState]
-    if {{$_captureOfflineDesign eq {{NULL}} || [$_captureOfflineState OK] != 1}} {{
-        error "DBO_CALL_FAILED: GetDesignAndSchematics: [_captureOfflineStatusMessage $_captureOfflineState] (code [$_captureOfflineState Code])"
-    }}
-    proc ::GetActivePMDesign {{}} {{ return $::captureOfflineDesign }}
-    set ::captureOfflineDesign $_captureOfflineDesign
-    set _captureOfflineResult [uplevel #0 $_captureOfflineOperation]
-{save_script}
-}} _captureOfflineError]
-
-if {{$_captureOfflineSession ne {{}} && $_captureOfflineDesign ne {{NULL}}}} {{
-    catch {{$_captureOfflineSession RemoveLib $_captureOfflineDesign}}
-}}
-if {{$_captureOfflineSession ne {{}}}} {{
-    catch {{DboTclHelper_sDeleteSession $_captureOfflineSession}}
-}}
-if {{$_captureOfflineState ne {{}}}} {{
-    catch {{$_captureOfflineState -delete}}
-}}
-
-if {{$_captureOfflineResultCode != 0}} {{
-    puts stderr "CAPTURE_OFFLINE_FAILED=$_captureOfflineError"
-    exit 1
-}}
-puts -nonewline $_captureOfflineResult
-"""
-    )
-
-
-class _JobBasicLimitInformation(ctypes.Structure):
-    _fields_ = [
-        ("PerProcessUserTimeLimit", ctypes.c_longlong),
-        ("PerJobUserTimeLimit", ctypes.c_longlong),
-        ("LimitFlags", wintypes.DWORD),
-        ("MinimumWorkingSetSize", ctypes.c_size_t),
-        ("MaximumWorkingSetSize", ctypes.c_size_t),
-        ("ActiveProcessLimit", wintypes.DWORD),
-        ("Affinity", ctypes.c_size_t),
-        ("PriorityClass", wintypes.DWORD),
-        ("SchedulingClass", wintypes.DWORD),
-    ]
-
-
-class _IoCounters(ctypes.Structure):
-    _fields_ = [
-        ("ReadOperationCount", ctypes.c_ulonglong),
-        ("WriteOperationCount", ctypes.c_ulonglong),
-        ("OtherOperationCount", ctypes.c_ulonglong),
-        ("ReadTransferCount", ctypes.c_ulonglong),
-        ("WriteTransferCount", ctypes.c_ulonglong),
-        ("OtherTransferCount", ctypes.c_ulonglong),
-    ]
-
-
-class _JobExtendedLimitInformation(ctypes.Structure):
-    _fields_ = [
-        ("BasicLimitInformation", _JobBasicLimitInformation),
-        ("IoInfo", _IoCounters),
-        ("ProcessMemoryLimit", ctypes.c_size_t),
-        ("JobMemoryLimit", ctypes.c_size_t),
-        ("PeakProcessMemoryUsed", ctypes.c_size_t),
-        ("PeakJobMemoryUsed", ctypes.c_size_t),
-    ]
-
-
-def _assign_kill_on_close_job(process: subprocess.Popen[bytes]) -> tuple[Any, int] | None:
-    if os.name != "nt":
-        return None
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
-    kernel32.SetInformationJobObject.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        wintypes.DWORD,
-    ]
-    kernel32.SetInformationJobObject.restype = wintypes.BOOL
-    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-    kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
-    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-    kernel32.TerminateJobObject.restype = wintypes.BOOL
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-    kernel32.CloseHandle.restype = wintypes.BOOL
-    job = kernel32.CreateJobObjectW(None, None)
-    if not job:
-        process.kill()
-        raise ToolExecutionError("Could not create a Windows Job Object for Cadence Tcl.")
-    information = _JobExtendedLimitInformation()
-    information.BasicLimitInformation.LimitFlags = 0x00002000
-    if not kernel32.SetInformationJobObject(
-        job, 9, ctypes.byref(information), ctypes.sizeof(information)
-    ) or not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(process._handle)):
-        kernel32.CloseHandle(job)
-        process.kill()
-        raise ToolExecutionError(
-            "Could not contain Cadence Tcl in a Windows Job Object."
-        )
-    return kernel32, job
-
-
-def _terminate_offline_process(
-    process: subprocess.Popen[bytes], job: tuple[Any, int] | None
-) -> None:
-    if job is not None:
-        kernel32, job_handle = job
-        kernel32.TerminateJobObject(job_handle, 1)
-    else:
-        process.kill()
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired as error:
-        process.kill()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired as termination_error:
-            raise ToolExecutionError(
-                "Cadence Tcl process tree could not be terminated."
-            ) from termination_error
-
-
-def _execute_offline_tcl(tclsh: Path, script: str, timeout: float) -> str:
-    creationflags = 0
-    if os.name == "nt":
-        creationflags = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
-    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
-        try:
-            process = subprocess.Popen(
-                [str(tclsh)],
-                stdin=subprocess.PIPE,
-                stdout=stdout_file,
-                stderr=stderr_file,
-                creationflags=creationflags,
-                env=_offline_child_environment(),
-            )
-        except OSError as error:
-            raise ToolExecutionError(f"Could not start Cadence Tcl: {error}") from error
-        job = _assign_kill_on_close_job(process)
-        try:
-            assert process.stdin is not None
-            process.stdin.write(script.encode("utf-8", errors="strict"))
-            process.stdin.close()
-            deadline = time.monotonic() + timeout
-            while process.poll() is None:
-                if (
-                    os.fstat(stdout_file.fileno()).st_size > MAX_OFFLINE_OUTPUT_BYTES
-                    or os.fstat(stderr_file.fileno()).st_size
-                    > MAX_OFFLINE_OUTPUT_BYTES
-                ):
-                    _terminate_offline_process(process, job)
-                    raise ToolExecutionError(
-                        "Cadence Tcl operation produced too much output."
-                    )
-                if time.monotonic() >= deadline:
-                    _terminate_offline_process(process, job)
-                    raise ToolExecutionError(
-                        f"Cadence Tcl operation timed out after {timeout:g} seconds."
-                    )
-                time.sleep(0.05)
-            if (
-                os.fstat(stdout_file.fileno()).st_size > MAX_OFFLINE_OUTPUT_BYTES
-                or os.fstat(stderr_file.fileno()).st_size > MAX_OFFLINE_OUTPUT_BYTES
-            ):
-                raise ToolExecutionError("Cadence Tcl operation produced too much output.")
-        except (BrokenPipeError, OSError) as error:
-            _terminate_offline_process(process, job)
-            raise ToolExecutionError(f"Cadence Tcl input failed: {error}") from error
-        finally:
-            if job is not None:
-                job[0].CloseHandle(job[1])
-        stdout_file.seek(0)
-        stderr_file.seek(0)
-        stdout = stdout_file.read()
-        stderr = stderr_file.read()
-    try:
-        output = stdout.decode("utf-8", errors="strict")
-        diagnostics = stderr.decode("utf-8", errors="strict").strip()
-    except UnicodeError as error:
-        raise ToolExecutionError("Cadence Tcl returned invalid UTF-8 output.") from error
-    if process.returncode != 0:
-        raise ToolExecutionError(diagnostics or "Cadence Tcl offline operation failed.")
-    return output
-
-
-def _persistent_windows_environment(name: str) -> str | None:
-    if winreg is None:
-        return None
-    locations = (
-        (winreg.HKEY_CURRENT_USER, r"Environment"),
-        (
-            winreg.HKEY_LOCAL_MACHINE,
-            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
-        ),
-    )
-    for hive, key_path in locations:
-        try:
-            with winreg.OpenKey(hive, key_path) as key:
-                value, value_type = winreg.QueryValueEx(key, name)
-        except OSError:
-            continue
-        if not isinstance(value, str) or not value:
-            continue
-        if value_type == winreg.REG_EXPAND_SZ:
-            value = os.path.expandvars(value)
-        return value
-    return None
-
-
-def _offline_child_environment() -> dict[str, str]:
-    environment = os.environ.copy()
-    for name in ("CDS_LIC_FILE", "LM_LICENSE_FILE"):
-        if environment.get(name):
-            continue
-        persistent = _persistent_windows_environment(name)
-        if persistent:
-            environment[name] = persistent
-    return environment
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _sibling_lock_exists(path: Path) -> bool:
-    wanted = f"{path.name}lck".casefold()
-    try:
-        return any(child.name.casefold() == wanted for child in path.parent.iterdir())
-    except OSError as error:
-        raise ToolExecutionError(f"Could not inspect the DSN directory: {error}") from error
-
-
-def _publish_new_file(source: Path, destination: Path) -> None:
-    try:
-        os.link(source, destination)
-    except FileExistsError as error:
-        raise ToolExecutionError(
-            "output_path was created by another process before publication."
-        ) from error
-    except OSError as error:
-        raise ToolExecutionError(f"Could not publish output_path: {error}") from error
-    try:
-        source.unlink()
-    except OSError:
-        # Both names reference the same verified bytes; staging cleanup can retry.
-        pass
-
-
-def _replace_file_with_backup(
-    destination: Path, replacement: Path, backup: Path | None
-) -> None:
-    if os.name != "nt":
-        raise ToolExecutionError("Offline Design in-place publication requires Windows.")
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.ReplaceFileW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.LPCWSTR,
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-    ]
-    kernel32.ReplaceFileW.restype = wintypes.BOOL
-    backup_value = None if backup is None else str(backup)
-    if not kernel32.ReplaceFileW(
-        str(destination), str(replacement), backup_value, 0x00000001, None, None
-    ):
-        error = ctypes.get_last_error()
-        raise OSError(error, ctypes.FormatError(error), str(destination))
-
-
-def _dsn_path_argument(
-    arguments: dict[str, Any], name: str, *, must_exist: bool
-) -> Path:
-    raw = _string_argument(arguments, name, required=True, max_length=32767)
-    assert raw is not None
-    path = Path(raw).expanduser()
-    if not path.is_absolute():
-        raise InvalidToolArguments(f"{name} must be an absolute path.")
-    if path.suffix.casefold() != ".dsn":
-        raise InvalidToolArguments(f"{name} must identify a .DSN file.")
-    try:
-        resolved = path.resolve(strict=must_exist)
-    except OSError as error:
-        raise InvalidToolArguments(f"{name} is not accessible: {error}") from error
-    if must_exist and not resolved.is_file():
-        raise InvalidToolArguments(f"{name} must identify an existing file.")
-    if not must_exist and not resolved.parent.is_dir():
-        raise InvalidToolArguments(f"{name} parent directory must exist.")
-    return resolved
-
-
-def _property_value_argument(arguments: dict[str, Any]) -> str:
-    if "value" not in arguments or type(arguments["value"]) is not str:
-        raise InvalidToolArguments("value must be a string.")
-    value = arguments["value"]
-    try:
-        encoded = value.encode("utf-8", errors="strict")
-    except UnicodeError as error:
-        raise InvalidToolArguments("value must be valid UTF-8 text.") from error
-    if b"\x00" in encoded:
-        raise InvalidToolArguments("value must not contain a NUL character.")
-    if len(value) > MAX_PROPERTY_VALUE_LENGTH:
-        raise InvalidToolArguments("value is too long.")
-    return value
-
-
-def _windows_file_version(path: Path) -> str | None:
-    if os.name != "nt":
-        return None
-    version = ctypes.WinDLL("version", use_last_error=True)
-    version.GetFileVersionInfoSizeW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
-    version.GetFileVersionInfoSizeW.restype = wintypes.DWORD
-    version.GetFileVersionInfoW.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.c_void_p,
-    ]
-    version.GetFileVersionInfoW.restype = wintypes.BOOL
-    version.VerQueryValueW.argtypes = [
-        ctypes.c_void_p,
-        wintypes.LPCWSTR,
-        ctypes.POINTER(ctypes.c_void_p),
-        ctypes.POINTER(wintypes.UINT),
-    ]
-    version.VerQueryValueW.restype = wintypes.BOOL
-    size = version.GetFileVersionInfoSizeW(str(path), None)
-    if not size:
-        return None
-    buffer = ctypes.create_string_buffer(size)
-    if not version.GetFileVersionInfoW(str(path), 0, size, buffer):
-        return None
-    translation = ctypes.c_void_p()
-    length = wintypes.UINT()
-    if not version.VerQueryValueW(
-        buffer,
-        "\\VarFileInfo\\Translation",
-        ctypes.byref(translation),
-        ctypes.byref(length),
-    ) or length.value < 4:
-        return None
-    language, codepage = ctypes.cast(
-        translation, ctypes.POINTER(ctypes.c_ushort * 2)
-    ).contents
-    value = ctypes.c_void_p()
-    query = f"\\StringFileInfo\\{language:04x}{codepage:04x}\\FileVersion"
-    if not version.VerQueryValueW(
-        buffer, query, ctypes.byref(value), ctypes.byref(length)
-    ):
-        return None
-    return ctypes.wstring_at(value, length.value).rstrip("\x00")
-
-
-class OfflineDesignAdapter:
-    def __init__(
-        self,
-        *,
-        cadence_root: Path | None = None,
-        read_timeout: float = 60,
-        write_timeout: float = 120,
-        executor: Any = _execute_offline_tcl,
-    ) -> None:
-        self.cadence_root = cadence_root
-        self.read_timeout = read_timeout
-        self.write_timeout = write_timeout
-        self.executor = executor
-
-    def _cadence_paths(self) -> tuple[Path, Path]:
-        configured = self.cadence_root
-        if configured is None:
-            environment_root = os.environ.get("CAPTURE_CADENCE_ROOT")
-            if environment_root:
-                configured = Path(environment_root)
-        if configured is None:
-            cds_root = shutil.which("cds_root")
-            # Windows may search the process working directory before PATH.
-            if (
-                cds_root is not None
-                and Path(cds_root).resolve().parent == Path.cwd().resolve()
-            ):
-                cds_root = None
-            if cds_root is None:
-                raise ToolExecutionError(
-                    "Cadence SPB 16.6 was not found; configure --cadence-root."
-                )
-            try:
-                discovered = subprocess.run(
-                    [cds_root, "cds_root"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="strict",
-                    timeout=10,
-                    check=True,
-                ).stdout.strip()
-            except (OSError, UnicodeError, subprocess.SubprocessError) as error:
-                raise ToolExecutionError(
-                    "Could not discover the Cadence installation with cds_root."
-                ) from error
-            configured = Path(discovered)
-        root = configured.expanduser().resolve()
-        tclsh = root / "tools" / "tcl84" / "bin" / "tclsh.exe"
-        dbo = root / "tools" / "capture" / "orDb_Dll_TCL.dll"
-        if not tclsh.is_file() or not dbo.is_file():
-            raise ToolExecutionError(
-                "The Cadence root must contain matching SPB 16.6 tclsh.exe and orDb_Dll_TCL.dll files."
-            )
-        if self.executor is _execute_offline_tcl:
-            dbo_version = _windows_file_version(dbo)
-            if dbo_version is None or not dbo_version.startswith("16.6"):
-                found = dbo_version or "unknown"
-                raise ToolExecutionError(
-                    f"Offline Design tools require an SPB 16.6 DBO DLL; found {found}."
-                )
-        return root, tclsh
-
-    def read_component_properties(self, arguments: Any) -> dict[str, Any]:
-        values = _validate_arguments_object(arguments)
-        design_path = _dsn_path_argument(values, "dsn_path", must_exist=True)
-        refdes, path, property_names, max_results = _component_read_arguments(
-            values, extra_allowed={"dsn_path"}
-        )
-        root, tclsh = self._cadence_paths()
-        operation = build_read_script(refdes, path, property_names, max_results)
-        raw = self.executor(
-            tclsh,
-            _build_offline_script(root, design_path, operation, save=False),
-            self.read_timeout,
-        )
-        result = _parse_read_result(raw, property_names)
-        normalized = design_path.as_posix()
-        for component in result["components"]:
-            component["design"] = normalized
-        return result
-
-    def set_component_property(self, arguments: Any) -> dict[str, Any]:
-        values = _validate_arguments_object(arguments)
-        allowed = {
-            "dsn_path",
-            "output_path",
-            "in_place",
-            "refdes",
-            "path",
-            "property_name",
-            "value",
-        }
-        unknown = sorted(set(values) - allowed)
-        if unknown:
-            raise InvalidToolArguments(f"Unknown argument(s): {', '.join(unknown)}.")
-        source = _dsn_path_argument(values, "dsn_path", must_exist=True)
-        in_place = values.get("in_place", False)
-        if type(in_place) is not bool:
-            raise InvalidToolArguments("in_place must be a boolean.")
-        has_output = "output_path" in values
-        if in_place == has_output:
-            raise InvalidToolArguments(
-                "Supply output_path, or set in_place to true, but not both."
-            )
-        if in_place:
-            destination = source
-        else:
-            destination = _dsn_path_argument(values, "output_path", must_exist=False)
-            if destination.exists():
-                raise InvalidToolArguments("output_path must not already exist.")
-        refdes = _string_argument(values, "refdes", required=True, max_length=256)
-        path = _string_argument(values, "path", max_length=4096)
-        property_name = _string_argument(
-            values,
-            "property_name",
-            required=True,
-            max_length=MAX_PROPERTY_NAME_LENGTH,
-        )
-        value = _property_value_argument(values)
-        assert refdes is not None and property_name is not None
-
-        source_locked = _sibling_lock_exists(source)
-        if in_place and source_locked:
-            raise ToolExecutionError(
-                f"DESIGN_LOCKED: {source} has a sibling .DSNlck file."
-            )
-        if not in_place and _sibling_lock_exists(destination):
-            raise ToolExecutionError(
-                f"DESIGN_LOCKED: {destination} has a sibling .DSNlck file."
-            )
-
-        root, tclsh = self._cadence_paths()
-        original_hash = _file_sha256(source)
-        staging_directory = Path(
-            tempfile.mkdtemp(prefix=".capture-ai-offline-", dir=destination.parent)
-        )
-        staging_design = staging_directory / "working.DSN"
-        backup: Path | None = None
-        result: dict[str, Any] | None = None
-        try:
-            shutil.copy2(source, staging_design)
-            if (
-                _file_sha256(staging_design) != original_hash
-                or _file_sha256(source) != original_hash
-            ):
-                raise ToolExecutionError("The source DSN changed while it was copied.")
-            set_operation = build_set_script(refdes, path, property_name, value)
-            raw_set = self.executor(
-                tclsh,
-                _build_offline_script(root, staging_design, set_operation, save=True),
-                self.write_timeout,
-            )
-            set_result = _parse_set_result(raw_set)
-
-            matched_path = set_result["path"]
-            verify_operation = build_read_script(
-                refdes, matched_path, [property_name], 2
-            )
-            raw_verify = self.executor(
-                tclsh,
-                _build_offline_script(
-                    root, staging_design, verify_operation, save=False
-                ),
-                self.write_timeout,
-            )
-            verification = _parse_read_result(raw_verify, [property_name])
-            if verification["count"] != 1 or verification["truncated"]:
-                raise ToolExecutionError(
-                    "PROPERTY_PERSISTENCE_FAILED: the saved occurrence was not unique after reopening."
-                )
-            persisted = verification["components"][0]["properties"][property_name]
-            if persisted != {"present": True, "value": value}:
-                raise ToolExecutionError(
-                    "PROPERTY_PERSISTENCE_FAILED: fresh-process readback did not match the requested value."
-                )
-
-            staged_hash = _file_sha256(staging_design)
-            if in_place:
-                if _sibling_lock_exists(source):
-                    raise ToolExecutionError(
-                        f"DESIGN_LOCKED: {source} became locked before publication."
-                    )
-                if _file_sha256(source) != original_hash:
-                    raise ToolExecutionError(
-                        "The source DSN changed before the verified result could be published."
-                    )
-                backup = source.with_name(
-                    f".{source.stem}.capture-ai-backup-{uuid.uuid4().hex}.DSN"
-                )
-                published = False
-                try:
-                    _replace_file_with_backup(source, staging_design, backup)
-                    published = True
-                    if _file_sha256(backup) != original_hash:
-                        raise OSError("the source DSN changed during atomic publication")
-                    if _sibling_lock_exists(source):
-                        raise OSError("the source DSN became locked during publication")
-                    if _file_sha256(source) != staged_hash:
-                        raise OSError("published DSN hash mismatch")
-                    backup.unlink()
-                    backup = None
-                except Exception as error:
-                    if published and backup is not None:
-                        try:
-                            if not source.exists() or _file_sha256(source) != staged_hash:
-                                raise OSError(
-                                    "the published DSN changed before rollback"
-                                )
-                            _replace_file_with_backup(source, backup, None)
-                            backup = None
-                        except OSError as restore_error:
-                            raise ToolExecutionError(
-                                f"DSN publication failed and rollback would overwrite concurrent work; backup remains at {backup}: {restore_error}"
-                            ) from error
-                        raise ToolExecutionError(
-                            f"Could not publish the verified DSN; the original was restored: {error}"
-                        ) from error
-                    if backup is not None and backup.exists():
-                        raise ToolExecutionError(
-                            f"Atomic DSN publication failed; backup remains at {backup}: {error}"
-                        ) from error
-                    raise ToolExecutionError(
-                        f"Atomic DSN publication failed before replacement: {error}"
-                    ) from error
-            else:
-                if _file_sha256(source) != original_hash:
-                    raise ToolExecutionError(
-                        "The source DSN changed before the verified output could be published."
-                    )
-                _publish_new_file(staging_design, destination)
-
-            result = {
-                "dsn_path": source.as_posix(),
-                "output_path": destination.as_posix(),
-                "source_locked": source_locked,
-                **set_result,
-            }
-            return result
-        finally:
-            active_error = sys.exc_info()[1]
-            try:
-                shutil.rmtree(staging_directory)
-            except OSError as cleanup_error:
-                message = f"Staging cleanup failed; files remain at {staging_directory}: {cleanup_error}"
-                if active_error is not None:
-                    raise ToolExecutionError(f"{active_error}\n{message}") from active_error
-                assert result is not None
-                result["cleanup_warning"] = message
-                result["staging_path"] = staging_directory.as_posix()
 
 
 INSPECT_SELECTION_TOOL = {
@@ -2141,7 +1482,9 @@ READ_DSN_TOOL = {
     "title": "Read component properties from an Offline Design",
     "description": (
         "Read effective string properties from an absolute DSN path without "
-        "starting the OrCAD Capture GUI. Omit refdes/path to list components."
+        "starting the OrCAD Capture GUI. Uses the vendored capture-dsn-cli on "
+        "SPB 17.4. Omit refdes/path to list components. A sibling .DSNlck is "
+        "never removed."
     ),
     "inputSchema": {
         "type": "object",
@@ -2162,6 +1505,7 @@ READ_DSN_TOOL = {
                 "maximum": MAX_RESULTS,
                 "default": 500,
             },
+            "object_id": {"type": "integer", "minimum": 0, "maximum": 4294967295},
         },
         "required": ["dsn_path"],
         "additionalProperties": False,
@@ -2180,8 +1524,10 @@ SET_DSN_TOOL = {
     "title": "Set an Occurrence Property in an Offline Design",
     "description": (
         "Set an occurrence property in a DSN without starting the OrCAD Capture "
-        "GUI, save it, and verify persistence in a fresh Cadence Tcl process. "
-        "Supply output_path, or explicitly set in_place to true."
+        "GUI. The vendored capture-dsn-cli stages a copy, saves it, and verifies "
+        "the value in a fresh SPB 17.4 tclsh process before publication. Supply "
+        "output_path, or explicitly set in_place to true. A sibling .DSNlck is "
+        "never removed; in-place publication fails while that lock exists."
     ),
     "inputSchema": {
         "type": "object",
@@ -2193,6 +1539,7 @@ SET_DSN_TOOL = {
             "path": {"type": "string", "minLength": 1},
             "property_name": {"type": "string", "minLength": 1},
             "value": {"type": "string"},
+            "object_id": {"type": "integer", "minimum": 0, "maximum": 4294967295},
         },
         "required": ["dsn_path", "refdes", "property_name", "value"],
         "oneOf": [
@@ -2215,6 +1562,269 @@ SET_DSN_TOOL = {
         "openWorldHint": False,
     },
 }
+
+
+def _dsn_tool(
+    name: str,
+    title: str,
+    description: str,
+    properties: dict[str, Any],
+    required: list[str] | None = None,
+    *,
+    read_only: bool,
+) -> dict[str, Any]:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+        "additionalProperties": False,
+    }
+    if required:
+        schema["required"] = required
+    return {
+        "name": name,
+        "title": title,
+        "description": description,
+        "inputSchema": schema,
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": not read_only,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    }
+
+
+_TRACE_PROPERTIES = {
+    "netlist": {"type": "object"},
+    "netlist_path": {"type": "string", "minLength": 1},
+    "start": {"type": "string", "minLength": 1},
+    "pin": {"type": "string", "minLength": 1},
+    "depth": {"type": "integer", "minimum": 0},
+    "through": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "until": {"type": "string", "minLength": 1},
+    "stop_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "auto_through": {"type": "boolean"},
+    "allow_draft": {"type": "boolean"},
+    "direction": {"type": "string", "enum": ["any", "downstream"]},
+}
+
+READ_BOM_TOOL = _dsn_tool(
+    "capture_read_bom",
+    "Read the active design as a BOM",
+    "Read one BOM row per reference designator from the design open in Capture. "
+    "The design is not saved. property_names adds columns besides Value, "
+    "Part Reference, and Source Package.",
+    {
+        "refdes": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "property_names": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+    },
+    read_only=True,
+)
+SET_BOM_TOOL = _dsn_tool(
+    "capture_set_bom",
+    "Set BOM rows on the active design",
+    "Create or replace occurrence properties for one or more reference designators "
+    "in the design open in Capture, then read every change back. The design is not "
+    "saved. If a later change fails or the readback does not match, already-changed "
+    "values are restored to the values read immediately before the batch.",
+    {
+        "changes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "object"},
+        },
+        "watch": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    },
+    ["changes"],
+    read_only=False,
+)
+EXTRACT_NETLIST_TOOL = _dsn_tool(
+    "capture_extract_netlist",
+    "Extract a netlist from the active design",
+    "Extract a capture-dsn.netlist.v1 document from the design open in Capture. "
+    "The design is not saved. A live session has no file hash; source.dsn is "
+    "'active' and source.sha256 is empty.",
+    {},
+    read_only=True,
+)
+TRACE_TOOL = _dsn_tool(
+    "capture_trace_circuit",
+    "Trace a passive path on the active design",
+    "Trace a passive signal path with capture_circuit. Pass a netlist object or "
+    "netlist_path from an earlier extract, or omit both to extract the design "
+    "open in Capture. The design is not modified.",
+    _TRACE_PROPERTIES,
+    ["start"],
+    read_only=True,
+)
+SUBCKT_TOOL = _dsn_tool(
+    "capture_build_subckt",
+    "Build a SPICE subcircuit from the active design",
+    "Trace a passive section of the design open in Capture and return the "
+    "capture_circuit SPICE subcircuit. The design is not modified.",
+    {**_TRACE_PROPERTIES, "name": {"type": "string", "minLength": 1}},
+    ["start"],
+    read_only=True,
+)
+PATTERNS_TOOL = _dsn_tool(
+    "capture_scan_patterns",
+    "Scan circuit patterns on the active design",
+    "Scan capture_circuit patterns against a netlist. Omit netlist to extract "
+    "the design open in Capture. The design is not modified.",
+    {
+        "netlist": {"type": "object"},
+        "netlist_path": {"type": "string", "minLength": 1},
+    },
+    read_only=True,
+)
+DIFF_NETLISTS_TOOL = _dsn_tool(
+    "capture_diff_netlists",
+    "Diff two netlist documents",
+    "Compare two capture-dsn.netlist.v1 documents with capture_circuit. Each of "
+    "old and new is either the document object or a filesystem path. No design "
+    "file is opened or saved.",
+    {
+        "old": {},
+        "new": {},
+    },
+    ["old", "new"],
+    read_only=True,
+)
+
+OFFLINE_BOM_READ_TOOL = _dsn_tool(
+    "capture_offline_bom_read",
+    "Read a DSN as a BOM without Capture GUI",
+    "Run capture-dsn-cli bom-read on an absolute DSN path. SPB 17.4, output is "
+    "the saved file, and a sibling .DSNlck is never removed.",
+    {
+        "dsn_path": {"type": "string", "minLength": 1},
+        "refdes": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "property_names": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+        },
+    },
+    ["dsn_path"],
+    read_only=True,
+)
+OFFLINE_BOM_SET_TOOL = _dsn_tool(
+    "capture_offline_bom_set",
+    "Set BOM rows in a DSN without Capture GUI",
+    "Run capture-dsn-cli bom-set. The batch is staged, reopened in a fresh "
+    "tclsh process, and published only when every change matches. Supply "
+    "output_path, or set in_place to true. A sibling .DSNlck is never removed, "
+    "and in-place publication fails while the source is locked.",
+    {
+        "dsn_path": {"type": "string", "minLength": 1},
+        "output_path": {"type": "string", "minLength": 1},
+        "in_place": {"type": "boolean"},
+        "changes": {"type": "array", "minItems": 1, "items": {"type": "object"}},
+        "expected_revision": {"type": "string", "minLength": 1},
+        "watch": {"type": "array", "items": {"type": "string", "minLength": 1}},
+    },
+    ["dsn_path", "changes"],
+    read_only=False,
+)
+OFFLINE_NETLIST_TOOL = _dsn_tool(
+    "capture_offline_netlist",
+    "Extract a netlist from a DSN without Capture GUI",
+    "Run capture-dsn-cli netlist. The DSN is opened read-only and is not saved.",
+    {
+        "dsn_path": {"type": "string", "minLength": 1},
+        "output_path": {"type": "string", "minLength": 1},
+    },
+    ["dsn_path"],
+    read_only=True,
+)
+OFFLINE_NETLIST_DIFF_TOOL = _dsn_tool(
+    "capture_offline_netlist_diff",
+    "Diff two netlist files without Capture",
+    "Run capture-dsn-cli netlist diff. No Cadence process is started.",
+    {
+        "old_path": {"type": "string", "minLength": 1},
+        "new_path": {"type": "string", "minLength": 1},
+        "output_path": {"type": "string", "minLength": 1},
+    },
+    ["old_path", "new_path"],
+    read_only=True,
+)
+OFFLINE_TRACE_TOOL = _dsn_tool(
+    "capture_offline_trace",
+    "Trace a passive path without Capture GUI",
+    "Run capture-dsn-cli trace. Pass dsn_path or netlist_path, not both.",
+    {
+        "dsn_path": {"type": "string", "minLength": 1},
+        "netlist_path": {"type": "string", "minLength": 1},
+        "start": {"type": "string", "minLength": 1},
+        "pin": {"type": "string", "minLength": 1},
+        "depth": {"type": "integer", "minimum": 0},
+        "through": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "until": {"type": "string", "minLength": 1},
+        "stop_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "auto_through": {"type": "boolean"},
+        "allow_draft": {"type": "boolean"},
+        "direction": {"type": "string", "enum": ["any", "downstream"]},
+        "output_path": {"type": "string", "minLength": 1},
+        "save_netlist": {"type": "string", "minLength": 1},
+    },
+    ["start"],
+    read_only=True,
+)
+OFFLINE_SUBCKT_TOOL = _dsn_tool(
+    "capture_offline_subckt",
+    "Export a SPICE subcircuit without Capture GUI",
+    "Run capture-dsn-cli subckt. The result's spice field is the CLI stdout. "
+    "Pass dsn_path or netlist_path, not both.",
+    {
+        "dsn_path": {"type": "string", "minLength": 1},
+        "netlist_path": {"type": "string", "minLength": 1},
+        "start": {"type": "string", "minLength": 1},
+        "pin": {"type": "string", "minLength": 1},
+        "depth": {"type": "integer", "minimum": 0},
+        "through": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "until": {"type": "string", "minLength": 1},
+        "name": {"type": "string", "minLength": 1},
+        "output_path": {"type": "string", "minLength": 1},
+    },
+    ["start"],
+    read_only=True,
+)
+OFFLINE_PATTERNS_TOOL = _dsn_tool(
+    "capture_offline_patterns",
+    "Scan or check circuit patterns without Capture GUI",
+    "Run capture-dsn-cli patterns scan (or check). scan requires dsn_path or "
+    "netlist_path. Patterns are not written into the design.",
+    {
+        "patterns_command": {"type": "string", "enum": ["scan", "check"]},
+        "dsn_path": {"type": "string", "minLength": 1},
+        "netlist_path": {"type": "string", "minLength": 1},
+        "patterns_dir": {"type": "string", "minLength": 1},
+        "output_path": {"type": "string", "minLength": 1},
+    },
+    read_only=True,
+)
+
+ACTIVE_DSN_TOOLS = (
+    READ_BOM_TOOL,
+    SET_BOM_TOOL,
+    EXTRACT_NETLIST_TOOL,
+    TRACE_TOOL,
+    SUBCKT_TOOL,
+    PATTERNS_TOOL,
+    DIFF_NETLISTS_TOOL,
+)
+OFFLINE_DSN_TOOLS = (
+    OFFLINE_BOM_READ_TOOL,
+    OFFLINE_BOM_SET_TOOL,
+    OFFLINE_NETLIST_TOOL,
+    OFFLINE_NETLIST_DIFF_TOOL,
+    OFFLINE_TRACE_TOOL,
+    OFFLINE_SUBCKT_TOOL,
+    OFFLINE_PATTERNS_TOOL,
+)
 
 
 def _server_meta() -> dict[str, Any]:
@@ -2308,9 +1918,11 @@ class CaptureMcpServer:
                     INSPECT_SELECTION_TOOL,
                     READ_TOOL,
                     SET_TOOL,
+                    *ACTIVE_DSN_TOOLS,
+                    *CONNECTIVITY_TOOLS,
                     READ_DSN_TOOL,
                     SET_DSN_TOOL,
-                    *CONNECTIVITY_TOOLS,
+                    *OFFLINE_DSN_TOOLS,
                 ]
             }
             if modern:
@@ -2351,8 +1963,11 @@ class CaptureMcpServer:
             "locator only when the user clearly refers to that earlier result. If a "
             "mutation target is ambiguous, refresh the selection or ask; never guess. "
             "Property writes use the occurrence refdes and exact path, change only "
-            "in-memory properties, verify readback, and never save the design. Offline "
-            "property writes save and verify the requested output DSN."
+            "in-memory properties, verify readback, and never save the design. "
+            "capture_set_bom restores already-changed values when a later change fails "
+            "or the readback does not match. Offline tools call capture-dsn-cli against "
+            "SPB 17.4: output copy is the default, a sibling .DSNlck is never removed, "
+            "and in-place writes fail while that lock exists."
         )
 
     @staticmethod
@@ -2389,16 +2004,40 @@ class CaptureMcpServer:
             elif name == SET_TOOL["name"]:
                 value = set_component_property(self.runtime_file, arguments)
             elif name == READ_DSN_TOOL["name"]:
-                if self.offline_adapter is None:
-                    raise ToolExecutionError("Offline DSN support is not configured.")
-                value = self.offline_adapter.read_component_properties(arguments)
+                values = _validate_arguments_object(arguments)
+                _reject_unknown(
+                    values,
+                    {"dsn_path", "refdes", "path", "property_names", "max_results", "object_id"},
+                )
+                value = self._offline().read_component_properties(values)
             elif name == SET_DSN_TOOL["name"]:
-                if self.offline_adapter is None:
-                    raise ToolExecutionError("Offline DSN support is not configured.")
-                value = self.offline_adapter.set_component_property(arguments)
+                values = _validate_arguments_object(arguments)
+                _reject_unknown(
+                    values,
+                    {
+                        "dsn_path",
+                        "output_path",
+                        "in_place",
+                        "refdes",
+                        "path",
+                        "property_name",
+                        "value",
+                        "object_id",
+                    },
+                )
+                value = self._offline().set_component_property(values)
+            elif name in {tool["name"] for tool in ACTIVE_DSN_TOOLS}:
+                value = self._call_active(name, arguments)
+            elif name in {tool["name"] for tool in OFFLINE_DSN_TOOLS}:
+                value = self._call_offline(name, arguments)
             else:
                 return self._error(request_id, -32602, f"Unknown tool: {name}")
-        except (InvalidToolArguments, ToolExecutionError) as error:
+        except (
+            InvalidToolArguments,
+            ToolExecutionError,
+            ActiveCaptureDsnError,
+            OfflineCaptureDsnError,
+        ) as error:
             return self._success(request_id, _tool_error(str(error), modern))
         except Exception:
             print("capture-mcp: unexpected tool failure", file=sys.stderr)
@@ -2407,6 +2046,162 @@ class CaptureMcpServer:
                 _tool_error("Unexpected Capture MCP server failure.", modern),
             )
         return self._success(request_id, _tool_result(value, modern))
+
+    def _active(self) -> ActiveDesignClient:
+        def execute(script: str) -> str:
+            try:
+                return _execute_capture_script(self.runtime_file, script)
+            except ToolExecutionError as error:
+                raise ActiveCaptureDsnError(str(error)) from error
+
+        return ActiveDesignClient(execute)
+
+    def _offline(self) -> Any:
+        if self.offline_adapter is None:
+            raise ToolExecutionError("Offline DSN support is not configured.")
+        return self.offline_adapter
+
+    def _call_active(self, name: str, arguments: Any) -> dict[str, Any]:
+        values = _validate_arguments_object(arguments)
+        client = self._active()
+        if name == READ_BOM_TOOL["name"]:
+            _reject_unknown(values, {"refdes", "property_names"})
+            refdes = _string_list(values.get("refdes"), "refdes")
+            extra = (
+                _property_names(values) if "property_names" in values else None
+            )
+            return client.read_bom(refdes=refdes, extra_properties=extra)
+        if name == SET_BOM_TOOL["name"]:
+            _reject_unknown(values, {"changes", "watch"})
+            if type(values.get("changes")) is not list or not values["changes"]:
+                raise InvalidToolArguments("changes must be a nonempty array.")
+            watch = _string_list(values.get("watch"), "watch")
+            return client.set_bom(values["changes"], watch=watch)
+        if name == EXTRACT_NETLIST_TOOL["name"]:
+            _reject_unknown(values, set())
+            return client.extract_netlist()
+        if name in {TRACE_TOOL["name"], SUBCKT_TOOL["name"]}:
+            _reject_unknown(
+                values,
+                {
+                    "netlist",
+                    "netlist_path",
+                    "start",
+                    "pin",
+                    "depth",
+                    "through",
+                    "until",
+                    "stop_refs",
+                    "auto_through",
+                    "allow_draft",
+                    "direction",
+                    "name",
+                },
+            )
+            netlist = self._netlist_argument(client, values)
+            request = resolve_trace_request(
+                netlist, trace_request_from_arguments(values)
+            )
+            if name == SUBCKT_TOOL["name"]:
+                subckt_name = values.get("name") or "traced"
+                if type(subckt_name) is not str or not subckt_name:
+                    raise InvalidToolArguments("name must be a nonempty string.")
+                return client.subckt(netlist, request, name=subckt_name)
+            return client.trace(netlist, request)
+        if name == PATTERNS_TOOL["name"]:
+            _reject_unknown(values, {"netlist", "netlist_path"})
+            return client.patterns(self._netlist_argument(client, values))
+        if name == DIFF_NETLISTS_TOOL["name"]:
+            _reject_unknown(values, {"old", "new"})
+            return client.diff(
+                load_netlist_document(values.get("old")),
+                load_netlist_document(values.get("new")),
+            )
+        raise ToolExecutionError(f"Unknown tool: {name}")
+
+    def _netlist_argument(
+        self, client: ActiveDesignClient, values: dict[str, Any]
+    ) -> dict[str, Any]:
+        has_document = "netlist" in values
+        has_path = "netlist_path" in values
+        if has_document and has_path:
+            raise InvalidToolArguments("Supply netlist or netlist_path, not both.")
+        if has_document:
+            if type(values["netlist"]) is not dict:
+                raise InvalidToolArguments("netlist must be an object.")
+            return values["netlist"]
+        if has_path:
+            return load_netlist_document(values["netlist_path"])
+        return client.extract_netlist()
+
+    def _call_offline(self, name: str, arguments: Any) -> dict[str, Any]:
+        values = _validate_arguments_object(arguments)
+        adapter = self._offline()
+        if name == OFFLINE_BOM_READ_TOOL["name"]:
+            _reject_unknown(values, {"dsn_path", "refdes", "property_names"})
+            return adapter.read_bom(values)
+        if name == OFFLINE_BOM_SET_TOOL["name"]:
+            _reject_unknown(
+                values,
+                {
+                    "dsn_path",
+                    "output_path",
+                    "in_place",
+                    "changes",
+                    "expected_revision",
+                    "watch",
+                },
+            )
+            return adapter.set_bom(values)
+        if name == OFFLINE_NETLIST_TOOL["name"]:
+            _reject_unknown(values, {"dsn_path", "output_path"})
+            return adapter.netlist(values)
+        if name == OFFLINE_NETLIST_DIFF_TOOL["name"]:
+            _reject_unknown(values, {"old_path", "new_path", "output_path"})
+            return adapter.netlist_diff(values)
+        if name == OFFLINE_TRACE_TOOL["name"]:
+            _reject_unknown(
+                values,
+                {
+                    "dsn_path",
+                    "netlist_path",
+                    "start",
+                    "pin",
+                    "depth",
+                    "through",
+                    "until",
+                    "stop_refs",
+                    "auto_through",
+                    "allow_draft",
+                    "direction",
+                    "output_path",
+                    "save_netlist",
+                },
+            )
+            return adapter.trace(values)
+        if name == OFFLINE_SUBCKT_TOOL["name"]:
+            _reject_unknown(
+                values,
+                {
+                    "dsn_path",
+                    "netlist_path",
+                    "start",
+                    "pin",
+                    "depth",
+                    "through",
+                    "until",
+                    "name",
+                    "output_path",
+                },
+            )
+            return adapter.subckt(values)
+        if name == OFFLINE_PATTERNS_TOOL["name"]:
+            _reject_unknown(
+                values,
+                {"patterns_command", "dsn_path", "netlist_path", "patterns_dir", "output_path"},
+            )
+            return adapter.patterns(values)
+        raise ToolExecutionError(f"Unknown tool: {name}")
 
     @staticmethod
     def _success(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -2472,8 +2267,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--cadence-root",
         type=Path,
         help=(
-            "Cadence SPB 16.6 installation root for offline DSN tools. "
-            "Defaults to CAPTURE_CADENCE_ROOT or cds_root discovery."
+            "Cadence SPB 17.4 installation root for offline DSN tools. "
+            "Defaults to CAPTURE_CADENCE_ROOT, then C:\\Cadence\\SPB_17.4."
         ),
     )
     parser.add_argument(

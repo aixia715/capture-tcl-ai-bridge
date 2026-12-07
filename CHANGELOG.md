@@ -4,6 +4,39 @@
 
 ## [Unreleased]
 
+## [0.1.0-beta.8] - 2026-12-07
+
+### Added
+
+- 以 git submodule `vendor/capture-dsn-cli`（`71c1a8b`）复用 `capture_tcl`、
+  `capture_circuit` 和 `capture_nogui_cli.py`，不再在本仓库重写这些脚本。
+- Active Design MCP/CLI：`capture_read_bom`、`capture_set_bom`、
+  `capture_extract_netlist`、`capture_trace_circuit`、`capture_build_subckt`、
+  `capture_scan_patterns`、`capture_diff_netlists`。实时脚本使用
+  `ActiveDesign()`（`GetActiveDesign`），不保存、不开关 session。
+- 实时批量写入先读快照，逐项回读；失败或回读不一致时，用同一套
+  `build_bom_set_script` / `build_set_script` 把已改值写回原值。
+- Offline Design 改为调用 vendored CLI，覆盖 `read`、`bom-read`、`set`、
+  `bom-set`、`netlist`、`netlist diff`、`trace`、`subckt`、`patterns`。
+  默认 Cadence 根目录是 `C:\Cadence\SPB_17.4`，可用 `--cadence-root` 或
+  `CAPTURE_CADENCE_ROOT` 覆盖。
+- `install.ps1` 和发布 ZIP 部署上述文件，并写入安装清单。Git 检出里子模块
+  缺失或提交不一致时，安装在改任何文件之前失败，并提示
+  `git submodule update --init`。
+
+### Removed
+
+- 移除 SPB 16.6 `tclsh.exe + orDb_Dll_TCL` 离线实现。离线工具只走
+  capture-dsn-cli 的 SPB 17.4 路径，不再保留 16.6 开关。桥本身仍可在
+  Capture 16.6 的 Tcl 8.4 里运行。
+
+### Notes
+
+- `capture_tcl` 的实时 `build_bom_set_script` 会在 Tcl 里逐项回读，但失败时
+  不会自己撤销已经写上的值。撤销由本仓库在实时会话里补上。`Value` 和
+  `PCB Footprint` 不能删除，这是 capture-dsn-cli 的限制；若批量写入新建了
+  原先不存在的这两项，失败后的回滚无法把它们删掉，会报告回滚不完整。
+
 ## [0.1.0-beta.7] - 2026-11-14
 
 ### Added
@@ -142,9 +175,11 @@
 - 本仓库是执行中间层，不是自然语言 Agent 或 MCP Server；AI 客户端通过 CLI 或
   HTTP 协议调用它。
 
+[0.1.0-beta.8]: https://github.com/aixia715/capture-tcl-ai-bridge/compare/v0.1.0-beta.7...v0.1.0-beta.8
 [0.1.0-beta.1]: https://github.com/aixia715/capture-tcl-ai-bridge/releases/tag/v0.1.0-beta.1
 [0.1.0-beta.2]: https://github.com/aixia715/capture-tcl-ai-bridge/compare/v0.1.0-beta.1...v0.1.0-beta.2
 [0.1.0-beta.3]: https://github.com/aixia715/capture-tcl-ai-bridge/compare/v0.1.0-beta.2...v0.1.0-beta.3
 [0.1.0-beta.4]: https://github.com/aixia715/capture-tcl-ai-bridge/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.5]: https://github.com/aixia715/capture-tcl-ai-bridge/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.6]: https://github.com/aixia715/capture-tcl-ai-bridge/compare/v0.1.0-beta.5...v0.1.0-beta.6
+[0.1.0-beta.7]: https://github.com/aixia715/capture-tcl-ai-bridge/compare/v0.1.0-beta.6...v0.1.0-beta.7

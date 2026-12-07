@@ -20,10 +20,22 @@ class InstallGitGuardTests(unittest.TestCase):
         self.source = self.root / "source"
         self.source.mkdir()
         shutil.copyfile(ROOT / "install.ps1", self.source / "install.ps1")
+        self._plant_vendor()
         self.git("init")
         self.git("add", ".")
         self.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                  "commit", "-m", "baseline")
+
+    def _plant_vendor(self):
+        root = self.source / "vendor" / "capture-dsn-cli"
+        (root / "capture_circuit").mkdir(parents=True)
+        (root / "parts").mkdir()
+        (root / "patterns").mkdir()
+        for name in ("capture_tcl.py", "capture_nogui_cli.py", "capture_wine_dsn.py"):
+            (root / name).write_text("# stub\n", encoding="utf-8")
+        (root / "capture_circuit" / "__init__.py").write_text("", encoding="utf-8")
+        (root / "parts" / "part.md").write_text("part\n", encoding="utf-8")
+        (root / "patterns" / "pattern.md").write_text("pattern\n", encoding="utf-8")
 
     def git(self, *args):
         return subprocess.run(["git", "-C", str(self.source), *args],
@@ -72,6 +84,22 @@ class InstallGitGuardTests(unittest.TestCase):
     def test_release_without_git_reaches_runtime_preflight(self):
         (self.source / ".git").rename(self.root / "saved-git")
         self.assertIn("bundled runtime is missing", self.install())
+
+    def test_missing_submodule_names_the_init_command(self):
+        self.git("rm", "-r", "vendor")
+        self.git(
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000,71c1a8b240b8c639e92add1453026a5f2e631826,vendor/capture-dsn-cli",
+        )
+        self.git(
+            "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "-m", "record submodule",
+        )
+        message = self.install()
+        self.assertIn("git submodule update --init", message)
+        self.assertIn("missing or out of sync", message)
 
     def test_worktree_git_file_detects_dirty_state(self):
         worktree = self.root / "worktree"

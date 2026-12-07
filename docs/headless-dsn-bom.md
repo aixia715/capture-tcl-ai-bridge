@@ -1,5 +1,10 @@
 # 不启动 Capture GUI 读取 DSN 并导出 BOM
 
+> 0.1.0-beta.8 起，MCP 和安装后的离线命令不再走下面的 SPB 16.6 `orDb_Dll_TCL`
+> 示例。请改用 `vendor/capture-dsn-cli` 的 `capture_nogui_cli.py`（Windows 上
+> 为 SPB 17.4，默认 `C:\Cadence\SPB_17.4`）。见 [mcp.md](mcp.md) 和
+> [MIGRATION.md](../MIGRATION.md)。下面的 16.6 笔记只保留为历史调用记录。
+
 本文说明如何直接使用 Cadence 自带的 Tcl 解释器和 Capture Dbo DLL 读取 `.DSN`
 数据库，并导出基础 BOM 明细。整个过程不启动 `Capture.exe`，不需要当前项目的
 bridge，也不会把设计显示在 Capture Project Manager 中。

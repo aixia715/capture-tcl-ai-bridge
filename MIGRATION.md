@@ -1,5 +1,47 @@
 # Capture Tcl AI bridge migration
 
+## Offline Design now follows capture-dsn-cli (0.1.0-beta.8)
+
+Offline DSN access no longer launches SPB 16.6 `tools\tcl84\bin\tclsh.exe` or
+loads `orDb_Dll_TCL.dll`. Those code paths are removed, not hidden behind a
+flag. Offline MCP tools call `vendor/capture-dsn-cli` (`71c1a8b`) and therefore
+require a native Windows SPB 17.4 install. The default root is
+`C:\Cadence\SPB_17.4`; set `--cadence-root` or `CAPTURE_CADENCE_ROOT` to point
+elsewhere.
+
+What stays:
+
+- Output copy unless `in_place` is explicit.
+- A sibling `.DSNlck` is never deleted.
+- In-place writes fail with `DESIGN_LOCKED` while that lock exists.
+- Writes are staged, reopened in a fresh `tclsh.exe`, and published only after
+  that verification.
+
+The Capture Tcl bridge itself still loads in Capture 16.6 and 17.4. Only the
+no-GUI DSN tools moved.
+
+From a git checkout:
+
+```powershell
+git submodule update --init
+git status --short
+.\install.ps1
+```
+
+`install.ps1` stops before copying files when that submodule is missing or
+checked out at a different commit, and prints `git submodule update --init`.
+A release ZIP already contains the needed `capture_tcl`, `capture_circuit`,
+CLI, `parts`, and `patterns` files; it does not need Git.
+
+Live BOM batch writes do not save. `capture_tcl`'s Active Design bom-set
+script readbacks each property but does not roll the session back. AiBridge
+snapshots first and writes the previous values back when a later change fails
+or the readback mismatches. Deleting `Value` or `PCB Footprint` is refused by
+capture-dsn-cli, so a newly created one of those two cannot be removed during
+that rollback; the tool reports the incomplete restore.
+
+## Baseline import
+
 This standalone repository imports the bridge baseline from
 `D:\Documents\codeprj\tcl_bom`, worktree
 `D:\Documents\codeprj\tcl_bom\.worktrees\capture-tcl-ai-bridge`, on branch

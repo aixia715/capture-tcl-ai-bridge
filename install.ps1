@@ -140,6 +140,40 @@ function Write-TextAtomic {
     Move-Item -LiteralPath $temporary -Destination $Path -Force
 }
 
+function Test-CaptureDsnSubmodule {
+    param([string]$Root)
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $gitlink = @(& git -C $Root ls-files --stage -- vendor/capture-dsn-cli 2>&1)
+        $gitlinkExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    if ($gitlinkExit -ne 0) {
+        Stop-Install 'Could not verify the capture-dsn-cli submodule; nothing was installed.'
+    }
+    $gitlinkText = (@($gitlink) -join "`n").Trim()
+    if ([string]::IsNullOrWhiteSpace($gitlinkText) -or $gitlinkText -notmatch '(^|\s)160000\s') {
+        return
+    }
+    try {
+        $ErrorActionPreference = 'Continue'
+        $status = @(& git -C $Root submodule status -- vendor/capture-dsn-cli 2>&1)
+        $statusExit = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousPreference
+    }
+    $line = "$(@($status) | Select-Object -First 1)"
+    # A leading space means the checked-out commit matches the gitlink.
+    # '-', '+', and 'U' are missing, out of sync, or conflicted.
+    if ($statusExit -ne 0 -or $line -notmatch '^ ') {
+        Stop-Install 'capture-dsn-cli submodule is missing or out of sync. Run: git submodule update --init'
+    }
+}
+
+$script:SourceIsGitCheckout = $false
+
 # Reject dirty source checkouts before runtime validation or any writes.
 # A release ZIP has no .git metadata and does not require Git to install.
 # Walking parents also handles nested checkouts; .git can be a worktree file.
@@ -149,6 +183,8 @@ while ($null -ne $gitDirectory) {
         if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {
             Stop-Install 'Git is required to verify this source checkout; nothing was installed.'
         }
+        $script:SourceIsGitCheckout = $true
+        Test-CaptureDsnSubmodule -Root $SourceRoot
         $previousPreference = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
@@ -277,7 +313,53 @@ $plan = @(
         Source = Join-Path $SourceRoot 'capture_mcp_server.py'
         Target = Join-Path $canonicalPythonTarget 'capture_mcp_server.py'
     }
+    [pscustomobject]@{
+        Source = Join-Path $SourceRoot 'capture_dsn_vendor.py'
+        Target = Join-Path $canonicalPythonTarget 'capture_dsn_vendor.py'
+    }
+    [pscustomobject]@{
+        Source = Join-Path $SourceRoot 'capture_dsn_active.py'
+        Target = Join-Path $canonicalPythonTarget 'capture_dsn_active.py'
+    }
+    [pscustomobject]@{
+        Source = Join-Path $SourceRoot 'capture_dsn_offline.py'
+        Target = Join-Path $canonicalPythonTarget 'capture_dsn_offline.py'
+    }
 )
+$vendorRoot = Join-Path $SourceRoot 'vendor\capture-dsn-cli'
+foreach ($relative in @(
+        'capture_tcl.py',
+        'capture_nogui_cli.py',
+        'capture_wine_dsn.py',
+        'capture_circuit\__init__.py')) {
+    $vendorSource = Join-Path $vendorRoot $relative
+    if (-not (Test-Path -LiteralPath $vendorSource -PathType Leaf)) {
+        if ($script:SourceIsGitCheckout) {
+            Stop-Install 'capture-dsn-cli submodule is missing or out of sync. Run: git submodule update --init'
+        }
+        Stop-Install "vendored capture-dsn-cli is missing from this package ($relative). Re-download the release ZIP."
+    }
+}
+$vendorRelative = @('capture_tcl.py', 'capture_nogui_cli.py', 'capture_wine_dsn.py')
+foreach ($directoryName in @('capture_circuit', 'parts', 'patterns')) {
+    $directory = Join-Path $vendorRoot $directoryName
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        if ($script:SourceIsGitCheckout) {
+            Stop-Install 'capture-dsn-cli submodule is missing or out of sync. Run: git submodule update --init'
+        }
+        Stop-Install "vendored capture-dsn-cli is missing from this package ($directoryName). Re-download the release ZIP."
+    }
+    foreach ($vendorFile in @(Get-ChildItem -LiteralPath $directory -Recurse -File -Force)) {
+        if ($vendorFile.FullName -match '\\__pycache__\\' -or $vendorFile.Extension -eq '.pyc') { continue }
+        $vendorRelative += $vendorFile.FullName.Substring($vendorRoot.Length).TrimStart('\')
+    }
+}
+foreach ($relative in $vendorRelative) {
+    $plan += [pscustomobject]@{
+        Source = Join-Path $vendorRoot $relative
+        Target = Join-Path $canonicalPythonTarget $relative
+    }
+}
 $runtimeFiles = @(Get-ChildItem -LiteralPath $canonicalRuntimeSource -Recurse -File -Force)
 foreach ($runtimeFile in $runtimeFiles) {
     $relative = $runtimeFile.FullName.Substring($canonicalRuntimeSource.Length).TrimStart('\')
