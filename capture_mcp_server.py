@@ -22,8 +22,10 @@ from capture_dsn_active import (
     check_part_library,
     check_pattern_library,
     compact_netlist_result,
+    default_netlist_cache_path,
     find_component,
     load_netlist_document,
+    netlist_output_target,
     read_part_document,
     resolve_trace_request,
     trace_request_from_arguments,
@@ -1764,7 +1766,8 @@ _PART_MAP = _field(
     {"type": "array", "items": {"type": "string", "minLength": 1}},
     "GLOB=PART entries, for example WCJC/MUX*/U4*=ADG411. "
     "A pattern containing / matches the hierarchical path; otherwise it also matches the leaf refdes. "
-    "Read after parts_dir/_map.yaml.",
+    "A matching refdes or path wins over Model, Value, and alias. "
+    "Command entries are applied before parts_dir/_map.yaml.",
 )
 _PATTERNS_DIR = _field(
     {"type": "string", "minLength": 1},
@@ -1961,8 +1964,9 @@ READ_PART_DOC_TOOL = _dsn_tool(
     "capture_read_part_doc",
     "Read one part doc",
     "Read a part doc by refdes or occurrence path, using the netlist or the live "
-    "design to obtain Model and Value, or by a model string. Lookup order is Model, "
-    "then Value, then alias, then _map.yaml and part_map. Returns part, status, "
+    "design to obtain Model and Value, or by a model string. An explicit part_map "
+    "or _map.yaml match on the refdes or occurrence path wins, then Model, then "
+    "Value, then alias. Returns part, status, "
     "summary, pins, paths, channels, the device description, the in-design usage, "
     "and the file path. A miss returns status 'no doc'. The design is not saved.",
     {
@@ -2075,10 +2079,27 @@ OFFLINE_BOM_SET_TOOL = _dsn_tool(
 OFFLINE_NETLIST_TOOL = _dsn_tool(
     "capture_offline_netlist",
     "Extract a netlist from a DSN without Capture GUI",
-    "Run capture-dsn-cli netlist. The DSN is opened read-only and is not saved.",
+    "Run capture-dsn-cli netlist. The DSN is opened read-only and is not saved. "
+    "The netlist JSON is written to output_path, or to a temp cache path when "
+    "output_path is omitted. The reply is the compact summary: counts, hierarchy, "
+    "warnings, saved path, bytes, and sha256. Pass include_netlist true for the "
+    "full document, which must fit in the 1 MiB MCP message. output_path refuses "
+    "a .dsn suffix and a missing parent directory.",
     {
-        "dsn_path": {"type": "string", "minLength": 1},
-        "output_path": {"type": "string", "minLength": 1},
+        "dsn_path": _field(
+            {"type": "string", "minLength": 1},
+            "Absolute DSN path. The file is read and is not saved.",
+        ),
+        "output_path": _field(
+            {"type": "string", "minLength": 1},
+            "Where to write the netlist JSON. Refuses a .dsn path and a missing parent "
+            "directory. Omit to write a temp cache file instead.",
+        ),
+        "include_netlist": _field(
+            {"type": "boolean", "default": False},
+            "Return the full capture-dsn.netlist.v1 document. Default false. "
+            "The file is written either way.",
+        ),
     },
     ["dsn_path"],
     read_only=True,
@@ -2157,8 +2178,9 @@ OFFLINE_READ_PART_DOC_TOOL = _dsn_tool(
     "capture_offline_read_part_doc",
     "Read one part doc from a DSN or netlist",
     "Read a part doc by refdes or occurrence path on a DSN or saved netlist, or by "
-    "a model string. Lookup order is Model, then Value, then alias, then _map.yaml "
-    "and part_map. A miss returns status 'no doc'. The DSN is not saved.",
+    "a model string. An explicit part_map or _map.yaml match on the refdes or "
+    "occurrence path wins, then Model, then Value, then alias. "
+    "A miss returns status 'no doc'. The DSN is not saved.",
     {
         "dsn_path": _field(
             {"type": "string", "minLength": 1},
@@ -2395,8 +2417,9 @@ class CaptureMcpServer:
             "save it with output_path, and reuse that file via netlist_path. Calls that omit "
             "both netlist and netlist_path reuse this server process's last live extraction "
             "unless refresh is true. That cache includes unsaved in-memory edits, and nothing "
-            "is ever saved. Read part docs with capture_read_part_doc; lookup is Model, then "
-            "Value, then alias, then _map.yaml or part_map. Verified docs are followed when "
+            "is ever saved. Read part docs with capture_read_part_doc. An explicit part_map "
+            "or _map.yaml match on the refdes or occurrence path wins, then Model, then "
+            "Value, then alias. Verified docs are followed when "
             "auto_through is set; draft docs are followed only with allow_draft. DNP is open "
             "and 0R is a short. Patterns are hints, not conclusions. Use the hierarchical "
             "occurrence path as the component identity."
@@ -2734,8 +2757,26 @@ class CaptureMcpServer:
             )
             return adapter.set_bom(values)
         if name == OFFLINE_NETLIST_TOOL["name"]:
-            _reject_unknown(values, {"dsn_path", "output_path"})
-            return adapter.netlist(values)
+            _reject_unknown(values, {"dsn_path", "output_path", "include_netlist"})
+            dsn_path = _optional_text(values, "dsn_path")
+            if dsn_path is None:
+                raise InvalidToolArguments("dsn_path is required.")
+            requested = _optional_text(values, "output_path")
+            target = netlist_output_target(
+                requested if requested is not None else str(default_netlist_cache_path(dsn_path))
+            )
+            document = adapter.netlist({"dsn_path": dsn_path})
+            saved = write_netlist_output(target, document)
+            include = _bool_argument(values, "include_netlist", default=False)
+            result = compact_netlist_result(
+                document,
+                saved_path=saved["path"],
+                include_netlist=include,
+                from_cache=False,
+            )
+            if include:
+                _assert_mcp_size(result)
+            return result
         if name == OFFLINE_NETLIST_DIFF_TOOL["name"]:
             _reject_unknown(values, {"old_path", "new_path", "output_path", "format"})
             document = adapter.netlist_diff(

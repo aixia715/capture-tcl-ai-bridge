@@ -24,7 +24,7 @@ Offline 工具要明确的 `dsn_path` 或 `netlist_path`。两条路径都不保
    结束条件：`nets` 不是空的，文件已写好，后续调用都用 `netlist_path`。
 
 2. **划出功能块。** 看层次摘要、引脚名、`Value` / `Model`，再用 `capture_read_part_doc`。
-   查找顺序是 Model，然后 Value，然后别名，然后 `_map.yaml` / `part_map`。
+   查找顺序和 `auto_through` 相同：位号或层次路径上的 `part_map` / `_map.yaml` 优先，然后 Model，然后 Value，然后别名。
    比较前去掉大小写、空格和 `*`。层次路径是身份。`RF_CHAIN/C1` 和 `RF_CHAIN2/C1`
    是两颗电容。重复引用的层次块要逐个实例看。
    结束条件：每个要跟踪的有源件都有文档状态，或明确是 `no doc`。
@@ -71,7 +71,9 @@ Offline 工具要明确的 `dsn_path` 或 `netlist_path`。两条路径都不保
 
 离线设计走对应的 `capture_offline_*` 工具。`capture_offline_subckt` 会把
 `auto_through`、`allow_draft`、`direction`、`stop_refs` 传给 CLI。
-`dsn_path` 和 `netlist_path` 二选一。
+`dsn_path` 和 `netlist_path` 二选一。`capture_offline_netlist` 把网表写到
+`output_path`（省略则写到临时缓存），默认只返回计数、层次、警告和路径；
+整份 JSON 要 `include_netlist: true`。DSN 不会被保存。
 
 ## 硬规则
 

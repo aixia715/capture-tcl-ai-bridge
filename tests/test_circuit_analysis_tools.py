@@ -114,10 +114,10 @@ def test_read_part_doc_lookup_order_and_no_doc():
     assert alias["part"] == "HSP206"
     assert alias["matched_by"] == "alias"
 
-    # Value's part name wins over Model's alias. Maps are the last resort.
+    # Same order as PartLibrary.lookup: Model (including alias) before Value.
     preferred = read_part_document(model="DG411", value="HSP206", path="WCJC/MUX1/U4")
-    assert preferred["part"] == "HSP206"
-    assert preferred["matched_by"] == "value"
+    assert preferred["part"] == "ADG411"
+    assert preferred["matched_by"] == "alias"
     mapped = read_part_document(
         model="UNKNOWN",
         value="UNKNOWN",
@@ -423,6 +423,155 @@ def test_mcp_result_guard_rejects_a_payload_over_one_mebibyte():
     huge = {"netlist": "x" * (600 * 1024), "saved_path": "C:/designs/netlist.json"}
     with pytest.raises(InvalidToolArguments, match="1 MiB"):
         mcp._assert_mcp_size(huge)
+
+
+def _mixer_part(part: str) -> str:
+    source = (ROOT / "vendor" / "capture-dsn-cli" / "parts" / "HSP206.md").read_text(
+        encoding="utf-8"
+    )
+    if part == "HSP206":
+        return source
+    return source.replace(
+        "part: HSP206\naliases:\n  - HSP-206\n",
+        "part: MYMIX\naliases: []\n",
+        1,
+    )
+
+
+def test_part_map_wins_over_value_for_read_trace_and_audit(tmp_path: Path):
+    parts = tmp_path / "parts"
+    parts.mkdir()
+    (parts / "HSP206.md").write_text(_mixer_part("HSP206"), encoding="utf-8")
+    (parts / "MYMIX.md").write_text(_mixer_part("MYMIX"), encoding="utf-8")
+    raw = FIXTURE.read_text(encoding="utf-8").replace("RF_CHAIN/U1", "U37")
+    netlist = json.loads(raw)
+    for component in netlist["components"]:
+        if component["path"] == "U37":
+            component["refdes"] = "U37"
+            component["value"] = "HSP206"
+            component["model"] = "HSP206"
+    maps = ["U37=MYMIX"]
+
+    documented = read_part_document(
+        model="HSP206",
+        value="HSP206",
+        path="U37",
+        refdes="U37",
+        parts_dir=str(parts),
+        part_maps=maps,
+    )
+    assert documented["part"] == "MYMIX"
+    assert documented["matched_by"] == "part_map"
+    without_map = read_part_document(
+        model="HSP206",
+        value="HSP206",
+        path="U37",
+        parts_dir=str(parts),
+    )
+    assert without_map["part"] == "HSP206"
+    assert without_map["matched_by"] == "model"
+
+    request = resolve_trace_request(
+        netlist,
+        trace_request_from_arguments(
+            {"start": "U37", "pin": "3", "auto_through": True, "allow_draft": True}
+        ),
+    )
+    traced = _client().trace(netlist, request, parts_dir=str(parts), part_maps=maps)
+    assert [hop["part"] for hop in traced["hops"] if hop["source"] == "part-doc"] == ["MYMIX"]
+
+    placeholder = json.loads(json.dumps(netlist))
+    for component in placeholder["components"]:
+        if component["path"] == "U37":
+            component["model"] = None
+            component["value"] = "TBD"
+    from capture_dsn_active import audit_part_placeholders
+
+    audit = audit_part_placeholders(placeholder, parts_dir=str(parts), part_maps=maps)
+    assert audit["placeholders"][0]["path"] == "U37"
+    assert audit["placeholders"][0]["mapped_part"] == "MYMIX"
+
+
+def test_offline_netlist_returns_a_compact_summary(tmp_path: Path):
+    document = _netlist()
+    calls: list[dict] = []
+
+    class Adapter:
+        def netlist(self, arguments):
+            calls.append(arguments)
+            return document
+
+    server = mcp.CaptureMcpServer(tmp_path / "runtime.json", offline_adapter=Adapter())
+    destination = tmp_path / "out" / "board.json"
+    destination.parent.mkdir()
+    summary = _call(
+        server,
+        "capture_offline_netlist",
+        {"dsn_path": "C:/designs/board.DSN", "output_path": str(destination)},
+    )
+    assert calls == [{"dsn_path": "C:/designs/board.DSN"}]
+    assert "netlist" not in summary
+    assert "components" not in summary
+    assert summary["counts"]["components"] == len(document["components"])
+    assert summary["counts"]["nets"] == len(document["nets"])
+    assert summary["counts"]["pins"] > 0
+    assert Path(summary["saved_path"]).resolve() == destination.resolve()
+    assert destination.read_text(encoding="utf-8").startswith("{")
+    assert json.loads(destination.read_text(encoding="utf-8"))["schema"] == "capture-dsn.netlist.v1"
+    assert summary["sha256"]
+    assert "DSN was not saved" in summary["note"]
+
+    full = _call(
+        server,
+        "capture_offline_netlist",
+        {
+            "dsn_path": "C:/designs/board.DSN",
+            "output_path": str(destination),
+            "include_netlist": True,
+        },
+    )
+    assert full["netlist"]["components"][0]["path"]
+
+    cached = _call(server, "capture_offline_netlist", {"dsn_path": "C:/designs/board.DSN"})
+    assert cached["saved_path"]
+    assert Path(cached["saved_path"]).is_file()
+    assert Path(cached["saved_path"]).suffix == ".json"
+    assert "capture-tcl-ai-bridge" in cached["saved_path"]
+
+    refused = server.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "capture_offline_netlist",
+                "arguments": {
+                    "dsn_path": "C:/designs/board.DSN",
+                    "output_path": str(tmp_path / "board.DSN"),
+                },
+            },
+        }
+    )
+    assert refused["result"]["isError"] is True
+    assert "DSN" in refused["result"]["content"][0]["text"]
+    assert calls[-1]["dsn_path"] == "C:/designs/board.DSN"
+    missing = server.handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "capture_offline_netlist",
+                "arguments": {
+                    "dsn_path": "C:/designs/board.DSN",
+                    "output_path": str(tmp_path / "missing-dir" / "net.json"),
+                },
+            },
+        }
+    )
+    assert missing["result"]["isError"] is True
+    assert "parent" in missing["result"]["content"][0]["text"]
+    assert len(calls) == 3
 
 
 def test_real_offline_subckt_follows_the_draft_part_doc():

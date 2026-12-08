@@ -14,6 +14,7 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import tempfile
 from typing import Any, Callable, Sequence
 
 from capture_dsn_vendor import CaptureDsnError, ensure_import_path
@@ -593,6 +594,32 @@ def _source_forbid(document: dict[str, Any]) -> Path | None:
     return path
 
 
+def default_netlist_cache_path(dsn_path: str) -> Path:
+    """Stable temp JSON path for one DSN. The directory is created. Never a ``.dsn``."""
+
+    if not isinstance(dsn_path, str) or not dsn_path.strip():
+        raise CaptureDsnError("dsn_path must be a nonempty string.")
+    identity = str(Path(dsn_path).expanduser())
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    stem = Path(dsn_path).stem
+    safe = "".join(character if character.isalnum() or character in "-_" else "_" for character in stem)
+    safe = (safe[:40] or "netlist")
+    folder = Path(tempfile.gettempdir()) / "capture-tcl-ai-bridge" / "netlists"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / f"{safe}-{digest}.json"
+
+
+def netlist_output_target(path: str) -> str:
+    """Absolute JSON path. A ``.dsn`` suffix or a missing parent directory is refused."""
+
+    if not isinstance(path, str) or not path.strip():
+        raise CaptureDsnError("output_path must be a nonempty string.")
+    try:
+        return str(_reject_output(path, forbid=None))
+    except HeadlessDsnError as error:
+        raise CaptureDsnError(str(error)) from error
+
+
 def write_netlist_output(path: str, document: dict[str, Any]) -> dict[str, Any]:
     """Write a netlist JSON atomically. A ``.dsn`` path is refused."""
 
@@ -640,7 +667,28 @@ def _netlist_counts(document: dict[str, Any]) -> dict[str, Any]:
         return dict(counts)
     components = document.get("components") if isinstance(document.get("components"), list) else []
     nets = document.get("nets") if isinstance(document.get("nets"), list) else []
-    return {"components": len(components), "nets": len(nets)}
+    pins = 0
+    for component in components:
+        if isinstance(component, dict) and isinstance(component.get("pins"), list):
+            pins += len(component["pins"])
+    return {"components": len(components), "nets": len(nets), "pins": pins}
+
+
+def _netlist_warnings(document: dict[str, Any]) -> list[str]:
+    warnings: list[str] = []
+    collisions = document.get("name_collisions")
+    if isinstance(collisions, list) and collisions:
+        warnings.append(f"{len(collisions)} refdes and net name collisions")
+    duplicate = document.get("duplicate_pins")
+    if isinstance(duplicate, list) and duplicate:
+        warnings.append(f"{len(duplicate)} duplicated flat-net pin records")
+    inconsistent = 0
+    for component in document.get("components") or []:
+        if isinstance(component, dict) and component.get("issues"):
+            inconsistent += 1
+    if inconsistent:
+        warnings.append(f"{inconsistent} components have inconsistent symbol properties")
+    return warnings
 
 
 def compact_netlist_result(
@@ -661,17 +709,21 @@ def compact_netlist_result(
     fingerprint = netlist_fingerprint(document)
     hierarchy = document.get("hierarchy") if isinstance(document.get("hierarchy"), dict) else {}
     live = source.get("dsn") == "active"
-    note = (
-        "Live extraction of the design open in Capture, including unsaved in-memory edits. "
-        "The design was not saved."
-        if live
-        else "Netlist document. The design was not saved."
-    )
+    if live:
+        note = (
+            "Live extraction of the design open in Capture, including unsaved in-memory edits. "
+            "The design was not saved."
+        )
+    elif saved_path:
+        note = "Netlist extracted from the DSN and written to saved_path. The DSN was not saved."
+    else:
+        note = "Netlist document. The design was not saved."
     result: dict[str, Any] = {
         "schema": "capture-dsn.netlist.summary.v1",
         "source": source,
         "counts": _netlist_counts(document),
         "hierarchy": hierarchy_summary(hierarchy),
+        "warnings": _netlist_warnings(document),
         "saved_path": saved_path,
         "bytes": fingerprint["bytes"],
         "sha256": fingerprint["sha256"],
@@ -712,35 +764,43 @@ def find_component(
     return matches[0]
 
 
+def _mapped_part(library: Any, path: str | None) -> Any:
+    """First ``_map.yaml`` / ``part_map`` hit. Same match rules as ``PartLibrary.lookup``."""
+
+    if not path:
+        return None
+    leaf = path.split("/")[-1]
+    for pattern, doc in library.maps:
+        if "/" in pattern:
+            matched = fnmatchcase(path, pattern)
+        else:
+            matched = fnmatchcase(path, pattern) or fnmatchcase(leaf, pattern)
+        if matched:
+            return doc
+    return None
+
+
 def _lookup_part_document(
     library: Any, *, model: str | None, value: str | None, path: str | None
 ) -> tuple[Any, str | None]:
-    """Model, then Value, then alias, then ``_map.yaml`` / ``part_map``."""
+    """Match ``PartLibrary.lookup``: path map, then Model, then Value.
 
-    by_name = {normalize_part_token(doc.part): doc for doc in library.parts}
-    by_alias: dict[str, Any] = {}
-    for doc in library.parts:
-        for alias in doc.aliases:
-            by_alias[normalize_part_token(alias)] = doc
+    A Model or Value token matches a part name or an alias. An explicit
+    refdes or path map wins over both.
+    """
+
+    mapped = _mapped_part(library, path)
+    if mapped is not None:
+        return mapped, "part_map"
     model_key = normalize_part_token(model)
     value_key = normalize_part_token(value)
-    if model_key and model_key in by_name:
-        return by_name[model_key], "model"
-    if value_key and value_key in by_name:
-        return by_name[value_key], "value"
-    if model_key and model_key in by_alias:
-        return by_alias[model_key], "alias"
-    if value_key and value_key in by_alias:
-        return by_alias[value_key], "alias"
-    if path:
-        leaf = path.split("/")[-1]
-        for pattern, doc in library.maps:
-            if "/" in pattern:
-                matched = fnmatchcase(path, pattern)
-            else:
-                matched = fnmatchcase(path, pattern) or fnmatchcase(leaf, pattern)
-            if matched:
-                return doc, "part_map"
+    for key, label in ((model_key, "model"), (value_key, "value")):
+        if not key or key not in library.by_token:
+            continue
+        doc = library.by_token[key]
+        if normalize_part_token(doc.part) == key:
+            return doc, label
+        return doc, "alias"
     return None, None
 
 
@@ -766,7 +826,7 @@ def _no_part_doc(
         "value": value,
         "path": path,
         "refdes": refdes,
-        "message": "No part doc matches this Model, Value, alias, or part map.",
+        "message": "No part doc matches a part_map entry, Model, Value, or alias.",
     }
 
 

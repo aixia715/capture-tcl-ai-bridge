@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `capture_read_part_doc` and the other AiBridge part lookups apply an explicit
+  `part_map` or `_map.yaml` match before Model, Value, and alias, matching
+  `PartLibrary.lookup` and `auto_through`.
+- `capture_offline_netlist` writes the netlist JSON and returns the compact
+  summary. `include_netlist: true` is required for the full document.
+
 ### Added
 
 - GUI trace and subckt load the part library and annotate patterns the same way

@@ -29,7 +29,7 @@ Windows. The server does not accept an arbitrary Tcl script.
 | `capture_nogui_set_dsn_component_property` | Offline `set`. |
 | `capture_offline_bom_read` | Offline `bom-read`. |
 | `capture_offline_bom_set` | Offline `bom-set`. |
-| `capture_offline_netlist` | Offline `netlist`. |
+| `capture_offline_netlist` | Extracts a DSN netlist without the GUI. Writes the JSON and returns the compact summary unless `include_netlist` is true. |
 | `capture_offline_netlist_diff` | Offline `netlist diff`. No Cadence process. |
 | `capture_offline_trace` | Offline `trace`. |
 | `capture_offline_subckt` | Offline `subckt`. `spice` is the CLI stdout. Forwards `auto_through`, `allow_draft`, `direction`, and `stop_refs`. |
@@ -363,10 +363,12 @@ A live extraction includes unsaved in-memory edits from the Capture session.
    last live extraction. Pass `refresh: true` after the open design changes.
    The cache dies with the process.
 
-3. Read the part before crossing it. `capture_read_part_doc` looks up Model,
-   then Value, then alias, then `_map.yaml` / `part_map`. The body comes back
-   as `sections.device_description` (`器件说明`) and `sections.in_design_usage`
-   (`本设计中的用法`). A miss is `status: "no doc"`.
+3. Read the part before crossing it. `capture_read_part_doc` uses the same
+   order as `auto_through`: an explicit `part_map` or `_map.yaml` match on the
+   refdes or occurrence path wins, then Model, then Value, then alias. The body
+   comes back as `sections.device_description` (`器件说明`) and
+   `sections.in_design_usage` (`本设计中的用法`). A miss is `status: "no doc"`.
+   A part whose Value is `HSP206` still reads as `MYMIX` when `U37=MYMIX` is mapped.
 
 4. Trace from a pin. `start` is a refdes, an occurrence path, or `REF:PIN`.
    `pin` is the pin number or name when `start` is not already `REF:PIN`.
@@ -402,6 +404,12 @@ A live extraction includes unsaved in-memory edits from the Capture session.
 6. Diff two saved netlists with `capture_diff_netlists` or
    `capture_offline_netlist_diff`. `format: "summary"` returns the Markdown
    report from `render_diff_markdown`. `format: "json"` returns the diff document.
+
+`capture_offline_netlist` writes the JSON and returns the same compact summary
+as the live extract: component, net, and pin counts, hierarchy, warnings,
+`saved_path`, `bytes`, and `sha256`. Pass `include_netlist: true` for the full
+document. Omit `output_path` and the file goes to a temp cache path. A `.dsn`
+suffix and a missing parent directory are refused. The DSN is not saved.
 
 Offline trace and subckt forward the same path options to `capture-dsn-cli`,
 including `auto_through`, `allow_draft`, `direction`, and `stop_refs` on subckt.
