@@ -1,0 +1,3 @@
+[submodule "vendor/capture-dsn-cli"]
+	path = vendor/capture-dsn-cli
+	url = https://github.com/aixia715/capture-dsn-cli.git

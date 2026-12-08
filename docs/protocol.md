@@ -15,7 +15,7 @@ Capture 的本机轮询始终可用。
 ```json
 {
   "service": "capture-tcl-bridge",
-  "version": "0.1.0-beta.7",
+  "version": "0.1.0-beta.8",
   "protocolVersion": 1,
   "baseUrl": "http://127.0.0.1:18767",
   "token": "<每次启动都不同的随机令牌>",

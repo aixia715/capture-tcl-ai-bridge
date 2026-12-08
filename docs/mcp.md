@@ -2,24 +2,49 @@
 
 `capture_mcp_server.py` is a local stdio MCP server for AI agents such as
 Codex, Claude Code and Hermes. Active Design tools talk to the authenticated
-Capture Tcl bridge; Offline Design tools use a standalone SPB 16.6 DBO session.
-The server intentionally exposes only eight closed-world tools:
+Capture Tcl bridge. Offline Design tools call the vendored `capture_nogui_cli.py`
+from `vendor/capture-dsn-cli`, which runs SPB 17.4 `tclsh.exe` natively on
+Windows. The server does not accept an arbitrary Tcl script.
 
 | Tool | Effect |
 | --- | --- |
 | `capture_inspect_selection` | Reads the Current Selection from the active schematic page and returns typed objects with locators. |
 | `capture_read_component_properties` | Lists components in the active design and reads requested effective string properties. |
+| `capture_set_component_property` | Changes one property on exactly one component and verifies it by immediate readback. |
+| `capture_read_bom` | Reads one BOM row per reference designator from the active design. |
+| `capture_set_bom` | Sets a batch of occurrence properties on the active design, readbacks every change, and restores previous values if any change fails. |
+| `capture_extract_netlist` | Extracts the active design. Returns counts, a hierarchy summary, and an optional saved path. The full netlist is included only when `include_netlist` is true. |
+| `capture_trace_circuit` | Traces a passive path with `capture_circuit` on the active design or a supplied netlist. |
+| `capture_build_subckt` | Builds a SPICE subcircuit for a traced passive section. |
+| `capture_scan_patterns` | Scans `capture_circuit` patterns against the active design or a supplied netlist. |
+| `capture_patterns_check` | Validates `patterns/*.md`. Does not read the design. |
+| `capture_read_part_doc` | Reads one part doc by refdes, occurrence path, or model string. |
+| `capture_parts_check` | Validates `parts/*.md`, optionally against a netlist. |
+| `capture_parts_audit` | Lists placed active parts whose Value is a placeholder and whose Model is empty. |
+| `capture_diff_netlists` | Diffs two netlist documents. Does not open a DSN. |
 | `capture_get_component_pins` | Reads all pins of exactly one component, including unconnected pins. |
 | `capture_get_pin_net` | Reads the design-wide flat net connected to one component pin. |
 | `capture_get_net_pins` | Reads component pins on one flat net across pages and hierarchy. |
-| `capture_set_component_property` | Changes one property on exactly one component and verifies it by immediate readback. |
-| `capture_nogui_read_dsn_component_properties` | Reads Component Information from an absolute DSN path without starting Capture GUI. |
-| `capture_nogui_set_dsn_component_property` | Sets one Occurrence Property in a staged DSN, saves it, and verifies it in a fresh process before publication. |
+| `capture_nogui_read_dsn_component_properties` | Offline `read`. |
+| `capture_nogui_set_dsn_component_property` | Offline `set`. |
+| `capture_offline_bom_read` | Offline `bom-read`. |
+| `capture_offline_bom_set` | Offline `bom-set`. |
+| `capture_offline_netlist` | Extracts a DSN netlist without the GUI. Writes the JSON and returns the compact summary unless `include_netlist` is true. |
+| `capture_offline_netlist_diff` | Offline `netlist diff`. No Cadence process. |
+| `capture_offline_trace` | Offline `trace`. |
+| `capture_offline_subckt` | Offline `subckt`. `spice` is the CLI stdout. Forwards `auto_through`, `allow_draft`, `direction`, and `stop_refs`. |
+| `capture_offline_patterns` | Offline `patterns scan` or `patterns check`. |
+| `capture_offline_read_part_doc` | Reads one part doc from a DSN, a saved netlist, or a model string. |
+| `capture_offline_parts_check` | Validates part docs, optionally against a saved netlist. |
+| `capture_offline_parts_audit` | Audits placeholder active parts in a DSN or saved netlist. |
 
-The Active Design write tool **does not save**; Capture remains where the user
-reviews and saves or discards that change. The Offline Design write tool is
-persistent and reports success only after a new `tclsh.exe` process reopens and
-verifies the saved DSN.
+Active Design writes **do not save**. `capture_set_bom` reads the targeted
+properties first. `capture_tcl`'s live bom-set script readbacks each write and
+errors on mismatch, but it does not undo earlier writes in the same Capture
+session. This server restores those values with another `build_bom_set_script`
+or per-symbol `build_set_script` and reports the original failure. Offline
+writes are persistent only after `capture-dsn-cli` reopens the staged DSN in a
+fresh `tclsh.exe` and publishes it.
 
 ## Prerequisites
 
@@ -36,11 +61,11 @@ source C:/cadence/SPB_17.4/tools/capture/tclscripts/capAutoLoad/captureAiBridge.
 AiBridge start
 ```
 
-Offline Design tools do not require the bridge or a running `capture.exe`. They
-require SPB 16.6. The MCP server uses `--cadence-root` when supplied, then
-`CAPTURE_CADENCE_ROOT`, then `cds_root cds_root`; the selected root must contain
-matching `tools\tcl84\bin\tclsh.exe` and
-`tools\capture\orDb_Dll_TCL.dll` files.
+Offline Design tools do not require the bridge or a running `capture.exe`.
+They require SPB 17.4. The default root is `C:\Cadence\SPB_17.4`.
+`--cadence-root` overrides `CAPTURE_CADENCE_ROOT`, which overrides that
+default. The selected root must contain `tools\bin\tclsh.exe` and
+`tools\bin\orDb_Dll_Tcl64.dll`. SPB 16.6 standalone DBO is no longer used.
 
 The MCP process is launched by the agent client. Do not start it in a separate
 terminal: stdio is reserved for MCP JSON-RPC traffic.
@@ -281,7 +306,136 @@ fails on errors, disagreement, or truncated results. Without `--refdes`, it trie
 the first 100 components until it finds a connected pin. This is live acceptance;
 the deterministic Tcl fixture tests alone do not establish Cadence compatibility.
 
+### Active Design BOM, netlist, and circuit analysis
+
+These tools render `capture_tcl` `ActiveDesign` scripts (`set design [GetActiveDesign]`)
+and send them through the bridge. Analysis after the netlist is extracted runs
+in-process with `capture_circuit` and does not call Cadence again.
+
+Read the whole board, or pass `refdes` and extra `property_names`:
+
+```json
+{"refdes": ["U1", "R10"], "property_names": ["Model"]}
+```
+
+`Value`, `Part Reference`, and `Source Package` are always included. Naming
+them again in `property_names` is rejected by `capture_tcl`.
+
+Batch-set occurrence properties. `value` is shorthand for `Value`. This call
+does not save:
+
+```json
+{
+  "changes": [
+    {"refdes": "R10", "value": "10k", "properties": {"Model": "RC0603"}},
+    {"refdes": "C1", "delete_properties": ["Model"]}
+  ],
+  "watch": ["PCB Footprint"]
+}
+```
+
+The same limits as `capture-dsn-cli` bom-set apply: `Part Reference`,
+`Reference`, and `Source Package` cannot be changed; `Value` and
+`PCB Footprint` cannot be deleted. If a write creates a previously missing
+`Value` or `PCB Footprint` and a later change fails, rollback cannot delete
+that new property, because the vendored library refuses those deletes. The
+tool reports the incomplete rollback instead of inventing a delete.
+
+### Circuit analysis workflow
+
+Do this once per design revision, then reuse the file. The design is never saved.
+A live extraction includes unsaved in-memory edits from the Capture session.
+
+1. Extract and save. The default reply is compact so it stays under the 1 MiB
+   MCP limit: counts, a hierarchy summary, `saved_path`, `bytes`, and `sha256`.
+
+   ```json
+   {"output_path": "C:\\designs\\netlist.json"}
+   ```
+
+   `include_netlist: true` also returns the `capture-dsn.netlist.v1` document.
+   `output_path` refuses a `.dsn` suffix and writes atomically. `source.dsn` is
+   `"active"` and `source.sha256` is empty.
+
+2. Reuse that file. `capture_trace_circuit`, `capture_build_subckt`,
+   `capture_scan_patterns`, `capture_read_part_doc`, and `capture_parts_audit`
+   accept `netlist` or `netlist_path`. Omitting both reuses this MCP process's
+   last live extraction. Pass `refresh: true` after the open design changes.
+   The cache dies with the process.
+
+3. Read the part before crossing it. `capture_read_part_doc` uses the same
+   order as `auto_through`: an explicit `part_map` or `_map.yaml` match on the
+   refdes or occurrence path wins, then Model, then Value, then alias. The body
+   comes back as `sections.device_description` (`器件说明`) and
+   `sections.in_design_usage` (`本设计中的用法`). A miss is `status: "no doc"`.
+   A part whose Value is `HSP206` still reads as `MYMIX` when `U37=MYMIX` is mapped.
+
+4. Trace from a pin. `start` is a refdes, an occurrence path, or `REF:PIN`.
+   `pin` is the pin number or name when `start` is not already `REF:PIN`.
+   `depth` defaults to 16. `through` entries are `REF:PIN_IN-PIN_OUT`.
+   `until` and `stop_refs` stop at a refdes or occurrence path. `direction` is
+   `any` (default) or `downstream`.
+
+   ```json
+   {
+     "netlist_path": "C:\\designs\\netlist.json",
+     "start": "RF_CHAIN/U1",
+     "pin": "3",
+     "auto_through": true
+   }
+   ```
+
+   `auto_through` follows verified part-doc paths. Draft docs are followed only
+   when `allow_draft` is also true, and the result keeps the draft status.
+   DNP is an open. `0R`, `0`, `0nH`, and `0H` are shorts. Pattern hits in the
+   summary are hints, not conclusions. The hierarchical occurrence path is the
+   component identity: `RF_CHAIN/C1` and `RF_CHAIN2/C1` are different parts.
+
+   `parts_dir`, `part_map` (`GLOB=PART`), `patterns_dir`, and `cables_path`
+   select the libraries. `output_path` on trace or subckt saves the netlist
+   JSON, not the SPICE text. `format` is `json` (default) or `summary`.
+
+5. Check the libraries when a doc is missing or a value is still a placeholder.
+   `capture_parts_check` validates `parts/*.md` and, with a netlist, the pin
+   numbers. `capture_parts_audit` lists placed active parts with a placeholder
+   Value and an empty Model. `capture_patterns_check` validates `patterns/*.md`.
+   None of these write the design.
+
+6. Diff two saved netlists with `capture_diff_netlists` or
+   `capture_offline_netlist_diff`. `format: "summary"` returns the Markdown
+   report from `render_diff_markdown`. `format: "json"` returns the diff document.
+
+`capture_offline_netlist` writes the JSON and returns the same compact summary
+as the live extract: component, net, and pin counts, hierarchy, warnings,
+`saved_path`, `bytes`, and `sha256`. Pass `include_netlist: true` for the full
+document. Omit `output_path` and the file goes to a temp cache path. A `.dsn`
+suffix and a missing parent directory are refused. The DSN is not saved.
+
+Offline trace and subckt forward the same path options to `capture-dsn-cli`,
+including `auto_through`, `allow_draft`, `direction`, and `stop_refs` on subckt.
+Pass `dsn_path` or `netlist_path`, not both. A sibling `.DSNlck` is never removed.
+
+`capture_build_subckt` takes the same trace arguments plus optional `name`.
+`capture_scan_patterns` takes an optional `netlist` object or `netlist_path`.
+`capture_diff_netlists` takes `old` and `new`, each a netlist object or a path.
+
+The same commands are available on the bridge CLI, which posts the rendered
+script to the existing `POST /v1/execute` endpoint:
+
+```powershell
+C:\tclpython\runtime\python.exe C:\tclpython\capture_tcl_cli.py bom-read --json
+C:\tclpython\runtime\python.exe C:\tclpython\capture_tcl_cli.py bom-set --changes C:\designs\changes.json
+C:\tclpython\runtime\python.exe C:\tclpython\capture_tcl_cli.py netlist --json
+C:\tclpython\runtime\python.exe C:\tclpython\capture_tcl_cli.py trace --from U1 --pin 3 --json
+C:\tclpython\runtime\python.exe C:\tclpython\capture_tcl_cli.py diff C:\designs\old.json C:\designs\new.json
+```
+
 ### Offline Design tools
+
+Offline tools shell out to `capture_nogui_cli.py`. Publication, lock handling,
+and the fresh-process check stay in that program. The default is an output
+copy. `in_place: true` fails with `DESIGN_LOCKED` when a sibling `.DSNlck`
+exists. The server never deletes that file.
 
 Read a DSN without starting Capture GUI:
 
@@ -351,10 +505,11 @@ locator).
 - A write must resolve to exactly one component. Duplicate refdes values require
   an exact hierarchical path.
 - Page object IDs are never used for component property writes.
-- Every Active Design write is read back immediately. Every Offline Design write
-  is saved and then re-read by a fresh `tclsh.exe` process before publication.
-- Active Design writes never save. Offline Design writes persist only the requested
-  Occurrence Property and never modify topology.
+- Every Active Design write is read back immediately. A batch write restores
+  already-changed values when readback fails. Every Offline Design write is
+  saved and then re-read by a fresh `tclsh.exe` process before publication.
+- Active Design writes never save. Offline Design writes persist only the
+  requested occurrence properties and never modify topology.
 - The runtime descriptor and bearer token remain governed by the bridge's
   existing localhost security model; see [security.md](security.md).
 
@@ -371,7 +526,7 @@ For a non-default runtime descriptor, append:
 Offline configuration options are:
 
 ```text
---cadence-root C:\Cadence\SPB_16.6
+--cadence-root C:\Cadence\SPB_17.4
 --offline-read-timeout 60
 --offline-write-timeout 120
 ```

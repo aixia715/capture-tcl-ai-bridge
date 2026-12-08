@@ -28,6 +28,12 @@ $SchemaVersion = 3
 $ServerName = 'capture_tcl_bridge_server.py'
 $CliName = 'capture_tcl_cli.py'
 $McpName = 'capture_mcp_server.py'
+$VendorName = 'capture_dsn_vendor.py'
+$ActiveName = 'capture_dsn_active.py'
+$OfflineName = 'capture_dsn_offline.py'
+$CaptureTclName = 'capture_tcl.py'
+$NoguiName = 'capture_nogui_cli.py'
+$WineName = 'capture_wine_dsn.py'
 $TclName = 'captureAiBridge.tcl'
 $AutoStartName = 'captureAiBridgeAutoStart.tcl'
 
@@ -96,16 +102,30 @@ if ($null -ne $runtimeTarget) {
 }
 
 # The only paths this script may ever delete, rebuilt from the target
-# directories rather than taken from the recorded entries. The auto-start
-# file is optional, so a manifest may record four entries or five; what
-# matters is that nothing outside this set is ever deletable.
+# directories rather than taken from the recorded entries. Capture Tcl and
+# the auto-start file are optional. Vendored capture-dsn-cli files live next
+# to the bridge, under capture_circuit, parts, or patterns, plus the
+# circuit-analysis skill and the part/pattern/netlist docs installed beside them.
 $allowed = @{}
 foreach ($candidate in @(
         (Join-Path $pythonTarget $ServerName),
         (Join-Path $pythonTarget $CliName),
-        (Join-Path $pythonTarget $McpName))) {
+        (Join-Path $pythonTarget $McpName),
+        (Join-Path $pythonTarget $VendorName),
+        (Join-Path $pythonTarget $ActiveName),
+        (Join-Path $pythonTarget $OfflineName),
+        (Join-Path $pythonTarget $CaptureTclName),
+        (Join-Path $pythonTarget $NoguiName),
+        (Join-Path $pythonTarget $WineName))) {
     $allowed[$candidate.ToLowerInvariant()] = $candidate
 }
+$vendorPrefixes = @(
+    (Join-Path $pythonTarget 'capture_circuit'),
+    (Join-Path $pythonTarget 'parts'),
+    (Join-Path $pythonTarget 'patterns'),
+    (Join-Path $pythonTarget 'skills'),
+    (Join-Path $pythonTarget 'docs')
+)
 foreach ($captureTclTarget in $captureTclTargets) {
     foreach ($candidate in @(
             (Join-Path $captureTclTarget $TclName),
@@ -134,7 +154,13 @@ foreach ($entry in $files) {
     $canonical = [IO.Path]::GetFullPath($entryPath)
     $key = $canonical.ToLowerInvariant()
     $runtimeFile = $null -ne $runtimeTarget -and $canonical.StartsWith($runtimeTarget + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
-    if (-not $allowed.ContainsKey($key) -and -not $runtimeFile) {
+    $vendorFile = $false
+    foreach ($prefix in $vendorPrefixes) {
+        if ($canonical.StartsWith($prefix + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+            $vendorFile = $true
+        }
+    }
+    if (-not $allowed.ContainsKey($key) -and -not $runtimeFile -and -not $vendorFile) {
         Stop-Uninstall (
             "install manifest records '$canonical', which is not one of the " +
             "files this project installs; nothing was removed.")
@@ -144,7 +170,7 @@ foreach ($entry in $files) {
     }
     $seen[$key] = $true
     $entries += [pscustomobject]@{
-        Path   = if ($runtimeFile) { $canonical } else { $allowed[$key] }
+        Path   = if ($runtimeFile -or $vendorFile) { $canonical } else { $allowed[$key] }
         Sha256 = "$entryHash".ToLowerInvariant()
     }
 }

@@ -26,6 +26,11 @@ UNINSTALL = ROOT / "uninstall.ps1"
 SERVER_NAME = "capture_tcl_bridge_server.py"
 CLI_NAME = "capture_tcl_cli.py"
 MCP_NAME = "capture_mcp_server.py"
+VENDOR_PY = (
+    "capture_dsn_vendor.py",
+    "capture_dsn_active.py",
+    "capture_dsn_offline.py",
+)
 TCL_NAME = "captureAiBridge.tcl"
 AUTOSTART_NAME = "captureAiBridgeAutoStart.tcl"
 
@@ -91,8 +96,18 @@ def sandbox(tmp_path: Path) -> SimpleNamespace:
     # Exercise release installation independently of the developer checkout.
     box.source = tmp_path / "release"
     box.source.mkdir()
-    for name in ("install.ps1", SERVER_NAME, CLI_NAME, MCP_NAME, TCL_NAME):
+    for name in ("install.ps1", SERVER_NAME, CLI_NAME, MCP_NAME, TCL_NAME, *VENDOR_PY):
         shutil.copyfile(ROOT / name, box.source / name)
+    vendor = ROOT / "vendor" / "capture-dsn-cli"
+    shutil.copytree(
+        vendor,
+        box.source / "vendor" / "capture-dsn-cli",
+        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
+    )
+    shutil.copytree(
+        ROOT / "skills" / "capture-circuit-analysis",
+        box.source / "skills" / "capture-circuit-analysis",
+    )
     box.install = box.source / "install.ps1"
     box.runtime_source = tmp_path / "bundled-runtime"
     (box.runtime_source / "Lib" / "site-packages" / "fastapi").mkdir(parents=True)
@@ -287,7 +302,7 @@ def test_install_writes_a_manifest_describing_the_installed_files(sandbox):
     assert Path(manifest["pythonExecutable"]) == (sandbox.runtime_target / "python.exe").resolve()
 
     recorded = {entry["path"]: entry["sha256"] for entry in manifest["files"]}
-    assert set(recorded) == {
+    required = {
         str(sandbox.server.resolve()),
         str(sandbox.cli.resolve()),
         str(sandbox.mcp.resolve()),
@@ -296,10 +311,18 @@ def test_install_writes_a_manifest_describing_the_installed_files(sandbox):
         str((sandbox.runtime_target / "python312._pth").resolve()),
         str((sandbox.runtime_target / "Lib" / "site-packages" / "fastapi" / "__init__.py").resolve()),
         str((sandbox.runtime_target / "Lib" / "site-packages" / "uvicorn" / "__init__.py").resolve()),
+        str((sandbox.python_target / "skills" / "capture-circuit-analysis" / "SKILL.md").resolve()),
     }
+    for name in ("netlist.md", "part-docs.md", "patterns.md"):
+        required.add(str((sandbox.python_target / "docs" / name).resolve()))
+    assert required <= set(recorded)
     for path, digest in recorded.items():
         assert digest == _sha256(Path(path))
         assert digest == digest.lower()
+        resolved = Path(path).resolve()
+        assert resolved.is_relative_to(sandbox.python_target.resolve()) or resolved.is_relative_to(
+            sandbox.capture_target.resolve()
+        )
 
 
 def test_install_is_idempotent(sandbox):

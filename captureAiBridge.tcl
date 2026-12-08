@@ -2,7 +2,7 @@
 # Sourcing this module is side-effect free; lifecycle is always explicit.
 
 set ::CaptureAiBridgeService {capture-tcl-bridge}
-set ::CaptureAiBridgeVersion {0.1.0-beta.7}
+set ::CaptureAiBridgeVersion {0.1.0-beta.8}
 set ::CaptureAiBridgeProtocolVersion 1
 set ::CaptureAiBridgePort 18767
 if {![info exists ::CaptureAiBridgeHost]} { set ::CaptureAiBridgeHost 127.0.0.1 }

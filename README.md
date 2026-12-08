@@ -1,6 +1,6 @@
 # Capture Tcl AI Bridge
 
-当前预发布版本：**0.1.0-beta.7**。
+当前预发布版本：**0.1.0-beta.8**。
 版本变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 把本机 AI 客户端或人工命令行提交的多行 Tcl，交给**正在运行的** OrCAD Capture
@@ -34,7 +34,14 @@
 
 **本机从源码安装或升级（常用）**
 
-先提交源码修改，确保 `git status --short` 没有输出。若桥正在运行，先在 Capture
+先初始化子模块并提交源码修改，确保 `git status --short` 没有输出：
+
+```powershell
+git submodule update --init
+```
+
+子模块缺失或提交不一致时，`install.ps1` 会直接失败并打印这条命令。
+若桥正在运行，先在 Capture
 控制台执行 `AiBridge stop`，等待显示 `stopped`。然后在 PowerShell 执行：
 
 ```powershell
@@ -44,7 +51,7 @@ cd D:\codeprj\capture-tcl-ai-bridge
 
 这里复用本机已有的 Python 运行环境，并更新 Capture 17.4 的桥脚本，无需重新下载
 Python。安装成功后，按下一节重新加载脚本并启动；`AiBridge status` 应显示
-`0.1.0-beta.7` 和 `http://127.0.0.1:18767`。
+`0.1.0-beta.8` 和 `http://127.0.0.1:18767`。
 
 **从 Release ZIP 安装**
 
@@ -66,6 +73,8 @@ SHA-256 记到 `%LOCALAPPDATA%\capture-tcl-ai-bridge\install.json`：
 | `capture_tcl_bridge_server.py` | `C:\tclpython` |
 | `capture_tcl_cli.py` | `C:\tclpython` |
 | `capture_mcp_server.py` | `C:\tclpython` |
+| `capture_dsn_vendor.py`、`capture_dsn_active.py`、`capture_dsn_offline.py` | `C:\tclpython` |
+| vendored `capture_tcl.py`、`capture_nogui_cli.py`、`capture_wine_dsn.py`、`capture_circuit\`、`parts\`、`patterns\` | `C:\tclpython` |
 | bundled `python.exe` + dependencies | `C:\tclpython\runtime` |
 | `captureAiBridge.tcl` | 自动检测到的每个 `C:\Cadence\SPB_*\tools\capture\tclscripts\capAutoLoad` |
 
@@ -113,7 +122,7 @@ AiBridge status
 ```
 
 `AiBridge status` 的第一行会显示版本，例如
-`Capture Tcl AI Bridge v0.1.0-beta.7`。
+`Capture Tcl AI Bridge v0.1.0-beta.8`。
 
 ### 3. 用命令行执行 Tcl
 
@@ -184,12 +193,32 @@ curl http://192.168.1.100:18767/v1/execute -H "Authorization: Bearer <token>" -H
 codex mcp add capture -- C:\tclpython\runtime\python.exe C:\tclpython\capture_mcp_server.py
 ```
 
-它暴露五个工具：三个工具检查或修改 Capture GUI 中的 Active Design，另外两个
-工具通过 SPB 16.6 自带的 `tclsh.exe + orDb_Dll_TCL` 直接读写磁盘上的 DSN，
-不启动 `capture.exe` 或 Capture GUI。离线写入先操作私有副本，再由第二个全新
-Cadence Tcl 进程重开验证，验证成功后才发布输出文件或替换原文件。所有属性写入
-都只操作 occurrence；本地属性不存在时创建 override。不会开放任意 Tcl。
-Codex、Claude Code、Hermes 的完整配置和工具参数见 [docs/mcp.md](docs/mcp.md)。
+Active Design 工具通过桥在当前打开的设计上读 BOM、批量改属性、抽网表，并用
+vendored `capture_circuit` 做 trace、subckt、patterns 和网表 diff。这些写入
+不保存设计；批量写入会立刻回读，任何失败或不一致都会把已经改过的值恢复成
+改之前的值。
+
+电路分析先 `capture_extract_netlist` 抽一次并写入 `output_path`，后面的跟踪、
+扫描和零件文档都用这份 JSON。默认只返回计数和层次摘要；要整份网表才设
+`include_netlist`。同一 MCP 进程会记住最近一次实时抽取，里面包含尚未保存的
+内存修改，设计本身从不落盘。零件文档先按位号或层次路径上的 `part_map` /
+`_map.yaml`，再按 Model、Value、别名查找，和 `auto_through` 相同。`auto_through` 只跟 verified 文档，draft 还要
+`allow_draft`。DNP 是开路，`0R` 是短路。模式命中是提示，不是结论。身份用层次
+路径。步骤见 `skills/capture-circuit-analysis/SKILL.md`，工具参数见
+[docs/mcp.md](docs/mcp.md) 的 Circuit analysis workflow。
+
+离线工具调用同一子模块里的 `capture_nogui_cli.py`，在 Windows 上用 SPB 17.4
+的 `C:\Cadence\SPB_17.4\tools\bin\tclsh.exe` 直接读写磁盘上的 DSN，不启动
+`capture.exe`。命令与 CLI 相同：`read`、`bom-read`、`set`、`bom-set`、
+`netlist`、`netlist diff`、`trace`、`subckt`、`patterns`。写入仍是暂存副本、
+新进程重开验证、原子发布；默认写到新文件，`.DSNlck` 永不删除，源文件被锁时
+原地写入失败。SPB 16.6 的独立 DBO 路径已经移除。
+
+不会开放任意 Tcl。Codex、Claude Code、Hermes 的完整配置和工具参数见
+[docs/mcp.md](docs/mcp.md)。
+
+同一套 Active Design 命令也可以走 CLI，经现有 HTTP `/v1/execute` 执行，
+例如 `capture_tcl_cli.py bom-read --json`。
 
 ### 6. 诊断日志（可选）
 

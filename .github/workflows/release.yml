@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+        with:
+          submodules: true
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
@@ -44,7 +46,15 @@ jobs:
         run: |
           $stage = Join-Path $env:RUNNER_TEMP 'capture-tcl-ai-bridge'
           New-Item -ItemType Directory -Path $stage | Out-Null
-          Copy-Item capture_tcl_bridge_server.py,capture_tcl_cli.py,capture_mcp_server.py,captureAiBridge.tcl,install.ps1,uninstall.ps1,README.md,LICENSE,CHANGELOG.md -Destination $stage
+          Copy-Item capture_tcl_bridge_server.py,capture_tcl_cli.py,capture_mcp_server.py,capture_dsn_vendor.py,capture_dsn_active.py,capture_dsn_offline.py,captureAiBridge.tcl,install.ps1,uninstall.ps1,README.md,LICENSE,CHANGELOG.md,MIGRATION.md -Destination $stage
+          $vendorStage = Join-Path $stage 'vendor\capture-dsn-cli'
+          New-Item -ItemType Directory -Path $vendorStage | Out-Null
+          Copy-Item vendor\capture-dsn-cli\capture_tcl.py,vendor\capture-dsn-cli\capture_nogui_cli.py,vendor\capture-dsn-cli\capture_wine_dsn.py -Destination $vendorStage
+          Copy-Item -Recurse vendor\capture-dsn-cli\capture_circuit,vendor\capture-dsn-cli\parts,vendor\capture-dsn-cli\patterns -Destination $vendorStage
+          $vendorDocs = Join-Path $vendorStage 'docs'
+          New-Item -ItemType Directory -Path $vendorDocs | Out-Null
+          Copy-Item vendor\capture-dsn-cli\docs\netlist.md,vendor\capture-dsn-cli\docs\part-docs.md,vendor\capture-dsn-cli\docs\patterns.md -Destination $vendorDocs
+          Copy-Item -Recurse skills -Destination $stage
           Copy-Item -Recurse examples,docs -Destination $stage
           Copy-Item -Recurse (Join-Path $env:RUNNER_TEMP 'runtime') -Destination (Join-Path $stage 'runtime')
           $version = (Get-Content VERSION -Raw).Trim()
@@ -65,6 +75,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Deployed runtime cannot import fastapi or uvicorn.' }
           & (Join-Path $smokePython 'runtime/python.exe') (Join-Path $smokePython 'capture_mcp_server.py') --help
           if ($LASTEXITCODE -ne 0) { throw 'Deployed runtime cannot start the MCP server.' }
+          & (Join-Path $smokePython 'runtime/python.exe') -c "import sys; sys.path.insert(0, r'$smokePython'); import capture_tcl, capture_circuit, capture_nogui_cli"
+          if ($LASTEXITCODE -ne 0) { throw 'Deployed runtime cannot import capture-dsn-cli.' }
       - uses: actions/upload-artifact@v4
         with:
           name: capture-tcl-ai-bridge-windows-x64
