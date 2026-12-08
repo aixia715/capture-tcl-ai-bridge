@@ -51,6 +51,10 @@ jobs:
           New-Item -ItemType Directory -Path $vendorStage | Out-Null
           Copy-Item vendor\capture-dsn-cli\capture_tcl.py,vendor\capture-dsn-cli\capture_nogui_cli.py,vendor\capture-dsn-cli\capture_wine_dsn.py -Destination $vendorStage
           Copy-Item -Recurse vendor\capture-dsn-cli\capture_circuit,vendor\capture-dsn-cli\parts,vendor\capture-dsn-cli\patterns -Destination $vendorStage
+          $vendorDocs = Join-Path $vendorStage 'docs'
+          New-Item -ItemType Directory -Path $vendorDocs | Out-Null
+          Copy-Item vendor\capture-dsn-cli\docs\netlist.md,vendor\capture-dsn-cli\docs\part-docs.md,vendor\capture-dsn-cli\docs\patterns.md -Destination $vendorDocs
+          Copy-Item -Recurse skills -Destination $stage
           Copy-Item -Recurse examples,docs -Destination $stage
           Copy-Item -Recurse (Join-Path $env:RUNNER_TEMP 'runtime') -Destination (Join-Path $stage 'runtime')
           $version = (Get-Content VERSION -Raw).Trim()

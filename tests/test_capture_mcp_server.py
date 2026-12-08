@@ -21,6 +21,10 @@ _EXPECTED_TOOL_NAMES = [
     "capture_trace_circuit",
     "capture_build_subckt",
     "capture_scan_patterns",
+    "capture_patterns_check",
+    "capture_read_part_doc",
+    "capture_parts_check",
+    "capture_parts_audit",
     "capture_diff_netlists",
     "capture_get_component_pins",
     "capture_get_pin_net",
@@ -34,6 +38,9 @@ _EXPECTED_TOOL_NAMES = [
     "capture_offline_trace",
     "capture_offline_subckt",
     "capture_offline_patterns",
+    "capture_offline_read_part_doc",
+    "capture_offline_parts_check",
+    "capture_offline_parts_audit",
 ]
 
 

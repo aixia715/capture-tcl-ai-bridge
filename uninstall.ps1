@@ -104,7 +104,8 @@ if ($null -ne $runtimeTarget) {
 # The only paths this script may ever delete, rebuilt from the target
 # directories rather than taken from the recorded entries. Capture Tcl and
 # the auto-start file are optional. Vendored capture-dsn-cli files live next
-# to the bridge, under capture_circuit, parts, or patterns.
+# to the bridge, under capture_circuit, parts, or patterns, plus the
+# circuit-analysis skill and the part/pattern/netlist docs installed beside them.
 $allowed = @{}
 foreach ($candidate in @(
         (Join-Path $pythonTarget $ServerName),
@@ -121,7 +122,9 @@ foreach ($candidate in @(
 $vendorPrefixes = @(
     (Join-Path $pythonTarget 'capture_circuit'),
     (Join-Path $pythonTarget 'parts'),
-    (Join-Path $pythonTarget 'patterns')
+    (Join-Path $pythonTarget 'patterns'),
+    (Join-Path $pythonTarget 'skills'),
+    (Join-Path $pythonTarget 'docs')
 )
 foreach ($captureTclTarget in $captureTclTargets) {
     foreach ($candidate in @(

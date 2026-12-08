@@ -198,6 +198,15 @@ vendored `capture_circuit` 做 trace、subckt、patterns 和网表 diff。这些
 不保存设计；批量写入会立刻回读，任何失败或不一致都会把已经改过的值恢复成
 改之前的值。
 
+电路分析先 `capture_extract_netlist` 抽一次并写入 `output_path`，后面的跟踪、
+扫描和零件文档都用这份 JSON。默认只返回计数和层次摘要；要整份网表才设
+`include_netlist`。同一 MCP 进程会记住最近一次实时抽取，里面包含尚未保存的
+内存修改，设计本身从不落盘。零件文档按 Model、Value、别名、再按 `_map.yaml`
+或 `part_map` 查找。`auto_through` 只跟 verified 文档，draft 还要
+`allow_draft`。DNP 是开路，`0R` 是短路。模式命中是提示，不是结论。身份用层次
+路径。步骤见 `skills/capture-circuit-analysis/SKILL.md`，工具参数见
+[docs/mcp.md](docs/mcp.md) 的 Circuit analysis workflow。
+
 离线工具调用同一子模块里的 `capture_nogui_cli.py`，在 Windows 上用 SPB 17.4
 的 `C:\Cadence\SPB_17.4\tools\bin\tclsh.exe` 直接读写磁盘上的 DSN，不启动
 `capture.exe`。命令与 CLI 相同：`read`、`bom-read`、`set`、`bom-set`、

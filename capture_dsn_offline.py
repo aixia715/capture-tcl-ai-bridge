@@ -197,6 +197,11 @@ class OfflineDesignAdapter:
             argv.append("--allow-draft")
         if arguments.get("direction"):
             argv.extend(["--direction", _text(arguments["direction"], "direction")])
+        _append_optional(argv, "--parts-dir", arguments.get("parts_dir"))
+        for item in _string_items(arguments.get("part_map"), "part_map"):
+            argv.extend(["--part-map", item])
+        _append_optional(argv, "--patterns-dir", arguments.get("patterns_dir"))
+        _append_optional(argv, "--cables", arguments.get("cables_path"))
         _append_optional(argv, "--output", arguments.get("output_path"))
         _append_optional(argv, "--save-netlist", arguments.get("save_netlist"))
         return argv
@@ -255,6 +260,14 @@ def _append_destination(argv: list[str], arguments: dict[str, Any]) -> None:
         argv.append("--in-place")
     else:
         argv.extend(["--output", _text(output, "output_path")])
+
+
+def _string_items(value: Any, name: str) -> list[str]:
+    if value is None:
+        return []
+    if type(value) is not list:
+        raise CaptureDsnError(f"{name} must be an array of strings.")
+    return [_text(item, name) for item in value]
 
 
 def _append_optional(argv: list[str], flag: str, value: Any) -> None:

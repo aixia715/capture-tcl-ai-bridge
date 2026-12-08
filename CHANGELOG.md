@@ -4,6 +4,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- GUI trace and subckt load the part library and annotate patterns the same way
+  as `capture-dsn trace`. `auto_through` follows verified part docs; draft docs
+  need `allow_draft`.
+- `capture_extract_netlist` returns a compact summary unless `include_netlist`
+  is true, can save the netlist with `output_path`, and keeps the last live
+  extraction in the MCP process. Later calls reuse it until `refresh` is true.
+  The cache includes unsaved in-memory edits. The design is never saved.
+- Trace and subckt accept `parts_dir`, `part_map`, `patterns_dir`, and
+  `cables_path`. Offline subckt forwards `auto_through`, `allow_draft`,
+  `direction`, and `stop_refs`.
+- Read-only tools: `capture_read_part_doc`, `capture_parts_check`,
+  `capture_parts_audit`, `capture_patterns_check`, and the offline twins that
+  apply. `format: summary` on trace, scan, and diff; diff summary is Markdown.
+- Codex skill `skills/capture-circuit-analysis/SKILL.md`. `install.ps1` deploys
+  it with the netlist, part-doc, and pattern docs.
+
 ## [0.1.0-beta.8] - 2026-12-07
 
 ### Added

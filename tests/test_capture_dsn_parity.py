@@ -359,3 +359,8 @@ def test_install_script_tells_a_git_checkout_to_init_the_submodule():
     assert "capture_circuit" in text
     assert "parts" in text
     assert "patterns" in text
+    assert "capture-circuit-analysis" in text
+    assert "part-docs.md" in text
+    uninstall = (ROOT / "uninstall.ps1").read_text(encoding="utf-8")
+    assert "skills" in uninstall
+    assert "docs" in uninstall

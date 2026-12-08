@@ -18,10 +18,18 @@ from typing import Any, BinaryIO
 from capture_dsn_active import (
     ActiveDesignClient,
     CaptureDsnError as ActiveCaptureDsnError,
+    audit_part_placeholders,
+    check_part_library,
+    check_pattern_library,
+    compact_netlist_result,
+    find_component,
     load_netlist_document,
+    read_part_document,
     resolve_trace_request,
     trace_request_from_arguments,
+    write_netlist_output,
 )
+from capture_circuit.diff import render_diff_markdown
 from capture_dsn_offline import CaptureDsnError as OfflineCaptureDsnError
 from capture_dsn_offline import OfflineDesignAdapter
 from capture_tcl_cli import (
@@ -1268,6 +1276,117 @@ def _string_list(value: Any, name: str) -> list[str] | None:
     return items
 
 
+def _optional_text(values: dict[str, Any], name: str) -> str | None:
+    if name not in values:
+        return None
+    return _string_argument(values, name)
+
+
+def _optional_string_list(values: dict[str, Any], name: str) -> list[str]:
+    if name not in values or values[name] is None or values[name] == []:
+        return []
+    listed = _string_list(values.get(name), name)
+    return list(listed or [])
+
+
+def _bool_argument(values: dict[str, Any], name: str, *, default: bool) -> bool:
+    if name not in values:
+        return default
+    if type(values[name]) is not bool:
+        raise InvalidToolArguments(f"{name} must be a boolean.")
+    return values[name]
+
+
+def _refresh_argument(values: dict[str, Any], *, default: bool) -> bool:
+    return _bool_argument(values, "refresh", default=default)
+
+
+def _format_argument(values: dict[str, Any]) -> str:
+    if "format" not in values:
+        return "json"
+    fmt = values["format"]
+    if fmt not in {"summary", "json"}:
+        raise InvalidToolArguments("format must be summary or json.")
+    return fmt
+
+
+def _text_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return str(value)
+
+
+def _library_kwargs(values: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "parts_dir": _optional_text(values, "parts_dir"),
+        "part_maps": _optional_string_list(values, "part_map"),
+        "patterns_dir": _optional_text(values, "patterns_dir"),
+    }
+
+
+def _save_netlist(values: dict[str, Any], document: dict[str, Any]) -> dict[str, Any] | None:
+    path = _optional_text(values, "output_path")
+    if path is None:
+        return None
+    return write_netlist_output(path, document)
+
+
+def _with_saved(document: dict[str, Any], saved: dict[str, Any] | None) -> dict[str, Any]:
+    if saved is None:
+        return document
+    return {**document, "saved_netlist": saved}
+
+
+def _explicit_netlist(values: dict[str, Any]) -> dict[str, Any] | None:
+    has_document = "netlist" in values
+    has_path = "netlist_path" in values
+    if has_document and has_path:
+        raise InvalidToolArguments("Supply netlist or netlist_path, not both.")
+    if has_document:
+        if type(values["netlist"]) is not dict:
+            raise InvalidToolArguments("netlist must be an object.")
+        return values["netlist"]
+    if has_path:
+        return load_netlist_document(values["netlist_path"])
+    return None
+
+
+def _present_document(kind: str, document: dict[str, Any], fmt: str) -> dict[str, Any]:
+    if fmt == "json":
+        return document
+    if kind == "trace":
+        return {"format": "summary", "summary": document.get("summary") or ""}
+    if kind == "scan":
+        lines = [
+            match["evidence"]
+            for match in document.get("matches") or []
+            if isinstance(match, dict) and match.get("evidence")
+        ]
+        return {"format": "summary", "summary": "\n".join(lines) or "no pattern matches"}
+    if kind == "diff":
+        try:
+            markdown = render_diff_markdown(document)
+        except (KeyError, TypeError) as error:
+            raise InvalidToolArguments(f"Could not render the diff report: {error}") from error
+        return {"format": "summary", "markdown": markdown}
+    raise InvalidToolArguments("format is not supported for this tool.")
+
+
+def _assert_mcp_size(value: dict[str, Any]) -> None:
+    encoded = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    # The tool result repeats the JSON once in content and once in structuredContent.
+    if len(encoded) * 2 + 1024 > MAX_MESSAGE_BYTES:
+        saved = value.get("saved_path")
+        where = f" It was saved to {saved}." if isinstance(saved, str) and saved else ""
+        raise InvalidToolArguments(
+            "The full netlist exceeds the 1 MiB MCP message limit."
+            + where
+            + " Call again with include_netlist false and reuse netlist_path."
+        )
+
+
 def _property_names(arguments: dict[str, Any]) -> list[str]:
     raw_names = arguments.get("property_names", list(DEFAULT_PROPERTIES))
     if type(raw_names) is not list or not raw_names:
@@ -1594,19 +1713,139 @@ def _dsn_tool(
     }
 
 
-_TRACE_PROPERTIES = {
-    "netlist": {"type": "object"},
-    "netlist_path": {"type": "string", "minLength": 1},
-    "start": {"type": "string", "minLength": 1},
-    "pin": {"type": "string", "minLength": 1},
-    "depth": {"type": "integer", "minimum": 0},
-    "through": {"type": "array", "items": {"type": "string", "minLength": 1}},
-    "until": {"type": "string", "minLength": 1},
-    "stop_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
-    "auto_through": {"type": "boolean"},
-    "allow_draft": {"type": "boolean"},
-    "direction": {"type": "string", "enum": ["any", "downstream"]},
-}
+def _field(schema: dict[str, Any], description: str) -> dict[str, Any]:
+    return {**schema, "description": description}
+
+
+_START = _field(
+    {"type": "string", "minLength": 1},
+    "Start refdes, hierarchical occurrence path, or REF:PIN. "
+    "The occurrence path is the identity when a refdes is repeated.",
+)
+_PIN = _field(
+    {"type": "string", "minLength": 1},
+    "Pin number or pin name. Omit when start is already REF:PIN.",
+)
+_DEPTH = _field(
+    {"type": "integer", "minimum": 0, "default": 16},
+    "Maximum number of series parts to cross. Default 16.",
+)
+_THROUGH = _field(
+    {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "Active-device crossings to force, each REF:PIN_IN-PIN_OUT.",
+)
+_UNTIL = _field(
+    {"type": "string", "minLength": 1},
+    "Stop upon reaching this refdes or hierarchical occurrence path.",
+)
+_STOP_REFS = _field(
+    {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "Extra refdes or hierarchical occurrence paths where the walk stops.",
+)
+_DIRECTION = _field(
+    {"type": "string", "enum": ["any", "downstream"], "default": "any"},
+    "any walks every passive connection. downstream separates upstream and feedback. Default any.",
+)
+_AUTO_THROUGH = _field(
+    {"type": "boolean"},
+    "Follow verified part-doc paths from the arrival pin to the documented exit pin. "
+    "Draft docs are not followed unless allow_draft is true.",
+)
+_ALLOW_DRAFT = _field(
+    {"type": "boolean"},
+    "Also follow draft part docs. Requires auto_through. Draft status stays in the result.",
+)
+_PARTS_DIR = _field(
+    {"type": "string", "minLength": 1},
+    "Directory of parts/*.md. Defaults to the installed parts directory. "
+    "_map.yaml in that directory is read.",
+)
+_PART_MAP = _field(
+    {"type": "array", "items": {"type": "string", "minLength": 1}},
+    "GLOB=PART entries, for example WCJC/MUX*/U4*=ADG411. "
+    "A pattern containing / matches the hierarchical path; otherwise it also matches the leaf refdes. "
+    "Read after parts_dir/_map.yaml.",
+)
+_PATTERNS_DIR = _field(
+    {"type": "string", "minLength": 1},
+    "Directory of patterns/*.md consulted while annotating a trace or scanning. "
+    "Defaults to the installed patterns directory. Pattern matches are hints, not conclusions.",
+)
+_CABLES_PATH = _field(
+    {"type": "string", "minLength": 1},
+    "YAML cable table. When the walk reaches one connector, it continues from the other end.",
+)
+_REFRESH = _field(
+    {"type": "boolean"},
+    "Re-read the design open in Capture instead of reusing this server process's cached live netlist. "
+    "The cache includes unsaved in-memory edits and is discarded when the process exits. "
+    "Ignored when netlist or netlist_path is supplied.",
+)
+_FORMAT = _field(
+    {"type": "string", "enum": ["summary", "json"], "default": "json"},
+    "json returns the full document. summary returns the text summary; for a diff, summary is Markdown.",
+)
+_NETLIST_OBJECT = _field(
+    {"type": "object"},
+    "A capture-dsn.netlist.v1 document. Omit both this and netlist_path to reuse this server "
+    "process's last live extraction, which includes unsaved in-memory edits.",
+)
+_NETLIST_PATH = _field(
+    {"type": "string", "minLength": 1},
+    "Filesystem path of a saved netlist JSON. Omit both this and netlist to reuse the session cache.",
+)
+_LIVE_NETLIST_OUTPUT = _field(
+    {"type": "string", "minLength": 1},
+    "Save the netlist JSON used for this call. Refuses a .dsn path, writes atomically, "
+    "and does not save the Capture design.",
+)
+
+
+def _trace_properties(*, active: bool, include_format: bool) -> dict[str, Any]:
+    properties: dict[str, Any] = {
+        "start": _START,
+        "pin": _PIN,
+        "depth": _DEPTH,
+        "through": _THROUGH,
+        "until": _UNTIL,
+        "stop_refs": _STOP_REFS,
+        "direction": _DIRECTION,
+        "auto_through": _AUTO_THROUGH,
+        "allow_draft": _ALLOW_DRAFT,
+        "parts_dir": _PARTS_DIR,
+        "part_map": _PART_MAP,
+        "patterns_dir": _PATTERNS_DIR,
+        "cables_path": _CABLES_PATH,
+    }
+    if active:
+        properties["netlist"] = _NETLIST_OBJECT
+        properties["netlist_path"] = _NETLIST_PATH
+        properties["refresh"] = _REFRESH
+        properties["output_path"] = _LIVE_NETLIST_OUTPUT
+    else:
+        properties["dsn_path"] = _field(
+            {"type": "string", "minLength": 1},
+            "Absolute DSN path. Pass this or netlist_path, not both. The DSN is not saved.",
+        )
+        properties["netlist_path"] = _field(
+            {"type": "string", "minLength": 1},
+            "Saved netlist JSON. Pass this or dsn_path, not both.",
+        )
+        properties["output_path"] = _field(
+            {"type": "string", "minLength": 1},
+            "Write the command result. Trace writes JSON; subckt writes SPICE. Refuses a .dsn path.",
+        )
+        properties["save_netlist"] = _field(
+            {"type": "string", "minLength": 1},
+            "When dsn_path is used, also write the extracted netlist JSON here. Refuses a .dsn path.",
+        )
+    if include_format:
+        properties["format"] = _FORMAT
+    return properties
+
+
+_ACTIVE_TRACE_KEYS = set(_trace_properties(active=True, include_format=True))
+_OFFLINE_TRACE_KEYS = set(_trace_properties(active=False, include_format=True))
 
 READ_BOM_TOOL = _dsn_tool(
     "capture_read_bom",
@@ -1644,39 +1883,143 @@ SET_BOM_TOOL = _dsn_tool(
 EXTRACT_NETLIST_TOOL = _dsn_tool(
     "capture_extract_netlist",
     "Extract a netlist from the active design",
-    "Extract a capture-dsn.netlist.v1 document from the design open in Capture. "
-    "The design is not saved. A live session has no file hash; source.dsn is "
-    "'active' and source.sha256 is empty.",
-    {},
+    "Extract the design open in Capture. The design is not saved. By default the "
+    "result is compact: counts, a hierarchy summary, and, when output_path is set, "
+    "the saved path, byte size, and sha256. The full netlist is returned only when "
+    "include_netlist is true, and it must fit in the 1 MiB MCP message. "
+    "source.dsn is 'active' and source.sha256 is empty because a live session has "
+    "no file hash. The result includes unsaved in-memory edits. This server process "
+    "keeps the last live extraction in memory; pass refresh false to reuse it.",
+    {
+        "output_path": _LIVE_NETLIST_OUTPUT,
+        "include_netlist": _field(
+            {"type": "boolean", "default": False},
+            "Return the full capture-dsn.netlist.v1 document. Default false, so the "
+            "reply stays within the 1 MiB MCP limit. Save with output_path and pass "
+            "netlist_path on later calls.",
+        ),
+        "refresh": _field(
+            {"type": "boolean", "default": True},
+            "Re-read the open design. Default true. Pass false to return this server "
+            "process's cached live extraction, which includes unsaved in-memory edits.",
+        ),
+    },
     read_only=True,
 )
 TRACE_TOOL = _dsn_tool(
     "capture_trace_circuit",
     "Trace a passive path on the active design",
     "Trace a passive signal path with capture_circuit. Pass a netlist object or "
-    "netlist_path from an earlier extract, or omit both to extract the design "
-    "open in Capture. The design is not modified.",
-    _TRACE_PROPERTIES,
+    "netlist_path, or omit both to reuse this server's cached live extraction "
+    "(or extract once when the cache is empty). Verified part docs are followed "
+    "when auto_through is true. The design is not saved. DNP is open and 0R is a short. "
+    "Patterns on the path are hints in the summary, not conclusions.",
+    _trace_properties(active=True, include_format=True),
     ["start"],
     read_only=True,
 )
 SUBCKT_TOOL = _dsn_tool(
     "capture_build_subckt",
     "Build a SPICE subcircuit from the active design",
-    "Trace a passive section of the design open in Capture and return the "
-    "capture_circuit SPICE subcircuit. The design is not modified.",
-    {**_TRACE_PROPERTIES, "name": {"type": "string", "minLength": 1}},
+    "Trace a passive section and return the capture_circuit SPICE subcircuit. "
+    "Same path rules as capture_trace_circuit. The design is not saved. "
+    "output_path saves the netlist JSON, not the SPICE text.",
+    {
+        **_trace_properties(active=True, include_format=False),
+        "name": _field(
+            {"type": "string", "minLength": 1},
+            "SPICE subcircuit name. Default traced.",
+        ),
+    },
     ["start"],
     read_only=True,
 )
 PATTERNS_TOOL = _dsn_tool(
     "capture_scan_patterns",
     "Scan circuit patterns on the active design",
-    "Scan capture_circuit patterns against a netlist. Omit netlist to extract "
-    "the design open in Capture. The design is not modified.",
+    "Scan capture_circuit patterns against a netlist. Omit netlist and netlist_path "
+    "to reuse the cached live extraction. Matches are hints, not conclusions. "
+    "The design is not modified.",
     {
-        "netlist": {"type": "object"},
-        "netlist_path": {"type": "string", "minLength": 1},
+        "netlist": _NETLIST_OBJECT,
+        "netlist_path": _NETLIST_PATH,
+        "patterns_dir": _PATTERNS_DIR,
+        "refresh": _REFRESH,
+        "format": _FORMAT,
+    },
+    read_only=True,
+)
+PATTERNS_CHECK_TOOL = _dsn_tool(
+    "capture_patterns_check",
+    "Validate circuit pattern docs",
+    "Validate patterns/*.md. Does not read the design and does not save anything. "
+    "patterns_dir defaults to the installed patterns directory.",
+    {"patterns_dir": _PATTERNS_DIR},
+    read_only=True,
+)
+READ_PART_DOC_TOOL = _dsn_tool(
+    "capture_read_part_doc",
+    "Read one part doc",
+    "Read a part doc by refdes or occurrence path, using the netlist or the live "
+    "design to obtain Model and Value, or by a model string. Lookup order is Model, "
+    "then Value, then alias, then _map.yaml and part_map. Returns part, status, "
+    "summary, pins, paths, channels, the device description, the in-design usage, "
+    "and the file path. A miss returns status 'no doc'. The design is not saved.",
+    {
+        "refdes": _field(
+            {"type": "string", "minLength": 1},
+            "Reference designator. Requires a netlist, netlist_path, or the live design.",
+        ),
+        "path": _field(
+            {"type": "string", "minLength": 1},
+            "Hierarchical occurrence path. This is the identity when a refdes is repeated.",
+        ),
+        "model": _field(
+            {"type": "string", "minLength": 1},
+            "Look up this model string directly. Do not also pass refdes or path.",
+        ),
+        "netlist": _NETLIST_OBJECT,
+        "netlist_path": _NETLIST_PATH,
+        "parts_dir": _PARTS_DIR,
+        "part_map": _PART_MAP,
+        "refresh": _REFRESH,
+    },
+    read_only=True,
+)
+PARTS_CHECK_TOOL = _dsn_tool(
+    "capture_parts_check",
+    "Validate the part-doc library",
+    "Validate parts/*.md. Pass netlist or netlist_path to compare matched parts "
+    "with the netlist's pin numbers and names. Omit both to validate the docs only; "
+    "the live design is not read. part_map entries are GLOB=PART.",
+    {
+        "netlist": _field(
+            {"type": "object"},
+            "Optional capture-dsn.netlist.v1 document to compare pin numbers and names against.",
+        ),
+        "netlist_path": _field(
+            {"type": "string", "minLength": 1},
+            "Optional saved netlist JSON to compare against. Omit both netlist and "
+            "netlist_path to validate the docs only.",
+        ),
+        "parts_dir": _PARTS_DIR,
+        "part_map": _PART_MAP,
+    },
+    read_only=True,
+)
+PARTS_AUDIT_TOOL = _dsn_tool(
+    "capture_parts_audit",
+    "Audit placeholder active parts",
+    "List placed active parts whose Value is a placeholder and whose Model is empty. "
+    "Omit netlist and netlist_path to use the cached live extraction. "
+    "Passives, connectors, test points, and DNP parts are omitted. "
+    "A part-map hit is reported as mapped_part. The design is not saved.",
+    {
+        "netlist": _NETLIST_OBJECT,
+        "netlist_path": _NETLIST_PATH,
+        "parts_dir": _PARTS_DIR,
+        "part_map": _PART_MAP,
+        "refresh": _REFRESH,
     },
     read_only=True,
 )
@@ -1685,10 +2028,11 @@ DIFF_NETLISTS_TOOL = _dsn_tool(
     "Diff two netlist documents",
     "Compare two capture-dsn.netlist.v1 documents with capture_circuit. Each of "
     "old and new is either the document object or a filesystem path. No design "
-    "file is opened or saved.",
+    "file is opened or saved. format summary returns the Markdown report.",
     {
-        "old": {},
-        "new": {},
+        "old": _field({}, "Earlier netlist document or filesystem path."),
+        "new": _field({}, "Later netlist document or filesystem path."),
+        "format": _FORMAT,
     },
     ["old", "new"],
     read_only=True,
@@ -1742,11 +2086,16 @@ OFFLINE_NETLIST_TOOL = _dsn_tool(
 OFFLINE_NETLIST_DIFF_TOOL = _dsn_tool(
     "capture_offline_netlist_diff",
     "Diff two netlist files without Capture",
-    "Run capture-dsn-cli netlist diff. No Cadence process is started.",
+    "Run capture-dsn-cli netlist diff. No Cadence process is started. "
+    "format summary returns the Markdown report. output_path still receives the JSON.",
     {
-        "old_path": {"type": "string", "minLength": 1},
-        "new_path": {"type": "string", "minLength": 1},
-        "output_path": {"type": "string", "minLength": 1},
+        "old_path": _field({"type": "string", "minLength": 1}, "Earlier netlist JSON."),
+        "new_path": _field({"type": "string", "minLength": 1}, "Later netlist JSON."),
+        "output_path": _field(
+            {"type": "string", "minLength": 1},
+            "Also write the diff JSON here. Refuses a .dsn path.",
+        ),
+        "format": _FORMAT,
     },
     ["old_path", "new_path"],
     read_only=True,
@@ -1754,22 +2103,9 @@ OFFLINE_NETLIST_DIFF_TOOL = _dsn_tool(
 OFFLINE_TRACE_TOOL = _dsn_tool(
     "capture_offline_trace",
     "Trace a passive path without Capture GUI",
-    "Run capture-dsn-cli trace. Pass dsn_path or netlist_path, not both.",
-    {
-        "dsn_path": {"type": "string", "minLength": 1},
-        "netlist_path": {"type": "string", "minLength": 1},
-        "start": {"type": "string", "minLength": 1},
-        "pin": {"type": "string", "minLength": 1},
-        "depth": {"type": "integer", "minimum": 0},
-        "through": {"type": "array", "items": {"type": "string", "minLength": 1}},
-        "until": {"type": "string", "minLength": 1},
-        "stop_refs": {"type": "array", "items": {"type": "string", "minLength": 1}},
-        "auto_through": {"type": "boolean"},
-        "allow_draft": {"type": "boolean"},
-        "direction": {"type": "string", "enum": ["any", "downstream"]},
-        "output_path": {"type": "string", "minLength": 1},
-        "save_netlist": {"type": "string", "minLength": 1},
-    },
+    "Run capture-dsn-cli trace. Pass dsn_path or netlist_path, not both. "
+    "The DSN is not saved. format summary returns the trace summary text.",
+    _trace_properties(active=False, include_format=True),
     ["start"],
     read_only=True,
 )
@@ -1777,17 +2113,14 @@ OFFLINE_SUBCKT_TOOL = _dsn_tool(
     "capture_offline_subckt",
     "Export a SPICE subcircuit without Capture GUI",
     "Run capture-dsn-cli subckt. The result's spice field is the CLI stdout. "
-    "Pass dsn_path or netlist_path, not both.",
+    "Pass dsn_path or netlist_path, not both. auto_through, allow_draft, direction, "
+    "and stop_refs are forwarded. The DSN is not saved.",
     {
-        "dsn_path": {"type": "string", "minLength": 1},
-        "netlist_path": {"type": "string", "minLength": 1},
-        "start": {"type": "string", "minLength": 1},
-        "pin": {"type": "string", "minLength": 1},
-        "depth": {"type": "integer", "minimum": 0},
-        "through": {"type": "array", "items": {"type": "string", "minLength": 1}},
-        "until": {"type": "string", "minLength": 1},
-        "name": {"type": "string", "minLength": 1},
-        "output_path": {"type": "string", "minLength": 1},
+        **_trace_properties(active=False, include_format=False),
+        "name": _field(
+            {"type": "string", "minLength": 1},
+            "SPICE subcircuit name. Default traced.",
+        ),
     },
     ["start"],
     read_only=True,
@@ -1796,13 +2129,93 @@ OFFLINE_PATTERNS_TOOL = _dsn_tool(
     "capture_offline_patterns",
     "Scan or check circuit patterns without Capture GUI",
     "Run capture-dsn-cli patterns scan (or check). scan requires dsn_path or "
-    "netlist_path. Patterns are not written into the design.",
+    "netlist_path. Patterns are not written into the design. "
+    "format summary returns the scan evidence lines.",
     {
-        "patterns_command": {"type": "string", "enum": ["scan", "check"]},
-        "dsn_path": {"type": "string", "minLength": 1},
-        "netlist_path": {"type": "string", "minLength": 1},
-        "patterns_dir": {"type": "string", "minLength": 1},
-        "output_path": {"type": "string", "minLength": 1},
+        "patterns_command": _field(
+            {"type": "string", "enum": ["scan", "check"]},
+            "scan matches a netlist. check validates the pattern docs only.",
+        ),
+        "dsn_path": _field(
+            {"type": "string", "minLength": 1},
+            "Absolute DSN path for scan. Pass this or netlist_path, not both.",
+        ),
+        "netlist_path": _field(
+            {"type": "string", "minLength": 1},
+            "Saved netlist JSON for scan.",
+        ),
+        "patterns_dir": _PATTERNS_DIR,
+        "output_path": _field(
+            {"type": "string", "minLength": 1},
+            "Write the scan or check JSON here. Refuses a .dsn path.",
+        ),
+        "format": _FORMAT,
+    },
+    read_only=True,
+)
+OFFLINE_READ_PART_DOC_TOOL = _dsn_tool(
+    "capture_offline_read_part_doc",
+    "Read one part doc from a DSN or netlist",
+    "Read a part doc by refdes or occurrence path on a DSN or saved netlist, or by "
+    "a model string. Lookup order is Model, then Value, then alias, then _map.yaml "
+    "and part_map. A miss returns status 'no doc'. The DSN is not saved.",
+    {
+        "dsn_path": _field(
+            {"type": "string", "minLength": 1},
+            "Absolute DSN path used to read Model and Value. Pass this or netlist_path.",
+        ),
+        "netlist_path": _field(
+            {"type": "string", "minLength": 1},
+            "Saved netlist JSON used to read Model and Value. Not required when model is set.",
+        ),
+        "refdes": _field(
+            {"type": "string", "minLength": 1},
+            "Reference designator in the netlist.",
+        ),
+        "path": _field(
+            {"type": "string", "minLength": 1},
+            "Hierarchical occurrence path. This is the identity when a refdes is repeated.",
+        ),
+        "model": _field(
+            {"type": "string", "minLength": 1},
+            "Look up this model string directly. Do not also pass refdes or path.",
+        ),
+        "parts_dir": _PARTS_DIR,
+        "part_map": _PART_MAP,
+    },
+    read_only=True,
+)
+OFFLINE_PARTS_CHECK_TOOL = _dsn_tool(
+    "capture_offline_parts_check",
+    "Validate part docs against an optional netlist",
+    "Validate parts/*.md. Pass netlist_path to compare pin numbers and names. "
+    "No Cadence process is started when only the docs are checked. Nothing is saved.",
+    {
+        "netlist_path": _field(
+            {"type": "string", "minLength": 1},
+            "Optional saved netlist JSON. Omit it to validate the docs only.",
+        ),
+        "parts_dir": _PARTS_DIR,
+        "part_map": _PART_MAP,
+    },
+    read_only=True,
+)
+OFFLINE_PARTS_AUDIT_TOOL = _dsn_tool(
+    "capture_offline_parts_audit",
+    "Audit placeholder active parts in a DSN or netlist",
+    "List placed active parts whose Value is a placeholder and whose Model is empty. "
+    "Pass dsn_path or netlist_path, not both. The DSN is not saved.",
+    {
+        "dsn_path": _field(
+            {"type": "string", "minLength": 1},
+            "Absolute DSN path. Pass this or netlist_path, not both.",
+        ),
+        "netlist_path": _field(
+            {"type": "string", "minLength": 1},
+            "Saved netlist JSON. Pass this or dsn_path, not both.",
+        ),
+        "parts_dir": _PARTS_DIR,
+        "part_map": _PART_MAP,
     },
     read_only=True,
 )
@@ -1814,6 +2227,10 @@ ACTIVE_DSN_TOOLS = (
     TRACE_TOOL,
     SUBCKT_TOOL,
     PATTERNS_TOOL,
+    PATTERNS_CHECK_TOOL,
+    READ_PART_DOC_TOOL,
+    PARTS_CHECK_TOOL,
+    PARTS_AUDIT_TOOL,
     DIFF_NETLISTS_TOOL,
 )
 OFFLINE_DSN_TOOLS = (
@@ -1824,6 +2241,9 @@ OFFLINE_DSN_TOOLS = (
     OFFLINE_TRACE_TOOL,
     OFFLINE_SUBCKT_TOOL,
     OFFLINE_PATTERNS_TOOL,
+    OFFLINE_READ_PART_DOC_TOOL,
+    OFFLINE_PARTS_CHECK_TOOL,
+    OFFLINE_PARTS_AUDIT_TOOL,
 )
 
 
@@ -1868,6 +2288,9 @@ class CaptureMcpServer:
         self.runtime_file = runtime_file
         self.offline_adapter = offline_adapter
         self.legacy_protocol: str | None = None
+        # Last live extraction in this server process. It includes unsaved
+        # in-memory Capture edits and is never written back to the design.
+        self._live_netlist: dict[str, Any] | None = None
 
     def handle(self, message: Any) -> dict[str, Any] | None:
         if type(message) is not dict or message.get("jsonrpc") != "2.0":
@@ -1967,7 +2390,16 @@ class CaptureMcpServer:
             "capture_set_bom restores already-changed values when a later change fails "
             "or the readback does not match. Offline tools call capture-dsn-cli against "
             "SPB 17.4: output copy is the default, a sibling .DSNlck is never removed, "
-            "and in-place writes fail while that lock exists."
+            "and in-place writes fail while that lock exists. "
+            "For circuit analysis, extract the live netlist once with capture_extract_netlist, "
+            "save it with output_path, and reuse that file via netlist_path. Calls that omit "
+            "both netlist and netlist_path reuse this server process's last live extraction "
+            "unless refresh is true. That cache includes unsaved in-memory edits, and nothing "
+            "is ever saved. Read part docs with capture_read_part_doc; lookup is Model, then "
+            "Value, then alias, then _map.yaml or part_map. Verified docs are followed when "
+            "auto_through is set; draft docs are followed only with allow_draft. DNP is open "
+            "and 0R is a short. Patterns are hints, not conclusions. Use the hierarchical "
+            "occurrence path as the component identity."
         )
 
     @staticmethod
@@ -2078,46 +2510,116 @@ class CaptureMcpServer:
             watch = _string_list(values.get("watch"), "watch")
             return client.set_bom(values["changes"], watch=watch)
         if name == EXTRACT_NETLIST_TOOL["name"]:
-            _reject_unknown(values, set())
-            return client.extract_netlist()
+            _reject_unknown(values, {"output_path", "include_netlist", "refresh"})
+            refresh = _refresh_argument(values, default=True)
+            document, from_cache = self._cached_live_netlist(client, refresh=refresh)
+            saved = _save_netlist(values, document)
+            include = _bool_argument(values, "include_netlist", default=False)
+            result = compact_netlist_result(
+                document,
+                saved_path=None if saved is None else saved["path"],
+                include_netlist=include,
+                from_cache=from_cache,
+            )
+            if include:
+                _assert_mcp_size(result)
+            return result
         if name in {TRACE_TOOL["name"], SUBCKT_TOOL["name"]}:
+            allowed = set(_ACTIVE_TRACE_KEYS)
+            if name == SUBCKT_TOOL["name"]:
+                allowed = (allowed - {"format"}) | {"name"}
+            else:
+                allowed = set(allowed)
+            _reject_unknown(values, allowed)
+            netlist = self._netlist_argument(client, values)
+            saved = _save_netlist(values, netlist)
+            try:
+                request = resolve_trace_request(
+                    netlist, trace_request_from_arguments(values)
+                )
+                library_kwargs = _library_kwargs(values)
+                if name == SUBCKT_TOOL["name"]:
+                    subckt_name = values.get("name") or "traced"
+                    if type(subckt_name) is not str or not subckt_name:
+                        raise InvalidToolArguments("name must be a nonempty string.")
+                    result = client.subckt(
+                        netlist, request, name=subckt_name, **library_kwargs
+                    )
+                else:
+                    traced = client.trace(netlist, request, **library_kwargs)
+                    result = _present_document(
+                        "trace", traced, _format_argument(values)
+                    )
+            except ActiveCaptureDsnError as error:
+                if saved is not None:
+                    raise ActiveCaptureDsnError(
+                        f"{error}\nNetlist saved to {saved['path']}."
+                    ) from error
+                raise
+            return _with_saved(result, saved)
+        if name == PATTERNS_TOOL["name"]:
+            _reject_unknown(
+                values, {"netlist", "netlist_path", "patterns_dir", "refresh", "format"}
+            )
+            scanned = client.patterns(
+                self._netlist_argument(client, values),
+                patterns_dir=_optional_text(values, "patterns_dir"),
+            )
+            return _present_document("scan", scanned, _format_argument(values))
+        if name == PATTERNS_CHECK_TOOL["name"]:
+            _reject_unknown(values, {"patterns_dir"})
+            return check_pattern_library(
+                patterns_dir=_optional_text(values, "patterns_dir")
+            )
+        if name == READ_PART_DOC_TOOL["name"]:
             _reject_unknown(
                 values,
                 {
+                    "refdes",
+                    "path",
+                    "model",
                     "netlist",
                     "netlist_path",
-                    "start",
-                    "pin",
-                    "depth",
-                    "through",
-                    "until",
-                    "stop_refs",
-                    "auto_through",
-                    "allow_draft",
-                    "direction",
-                    "name",
+                    "parts_dir",
+                    "part_map",
+                    "refresh",
                 },
             )
-            netlist = self._netlist_argument(client, values)
-            request = resolve_trace_request(
-                netlist, trace_request_from_arguments(values)
+            return self._read_part_doc(client, values, offline=False)
+        if name == PARTS_CHECK_TOOL["name"]:
+            _reject_unknown(values, {"netlist", "netlist_path", "parts_dir", "part_map"})
+            netlist = _explicit_netlist(values)
+            return check_part_library(
+                netlist=netlist,
+                parts_dir=_optional_text(values, "parts_dir"),
+                part_maps=_optional_string_list(values, "part_map"),
             )
-            if name == SUBCKT_TOOL["name"]:
-                subckt_name = values.get("name") or "traced"
-                if type(subckt_name) is not str or not subckt_name:
-                    raise InvalidToolArguments("name must be a nonempty string.")
-                return client.subckt(netlist, request, name=subckt_name)
-            return client.trace(netlist, request)
-        if name == PATTERNS_TOOL["name"]:
-            _reject_unknown(values, {"netlist", "netlist_path"})
-            return client.patterns(self._netlist_argument(client, values))
+        if name == PARTS_AUDIT_TOOL["name"]:
+            _reject_unknown(
+                values, {"netlist", "netlist_path", "parts_dir", "part_map", "refresh"}
+            )
+            return audit_part_placeholders(
+                self._netlist_argument(client, values),
+                parts_dir=_optional_text(values, "parts_dir"),
+                part_maps=_optional_string_list(values, "part_map"),
+            )
         if name == DIFF_NETLISTS_TOOL["name"]:
-            _reject_unknown(values, {"old", "new"})
-            return client.diff(
+            _reject_unknown(values, {"old", "new", "format"})
+            document = client.diff(
                 load_netlist_document(values.get("old")),
                 load_netlist_document(values.get("new")),
             )
+            return _present_document("diff", document, _format_argument(values))
         raise ToolExecutionError(f"Unknown tool: {name}")
+
+    def _cached_live_netlist(
+        self, client: ActiveDesignClient, *, refresh: bool
+    ) -> tuple[dict[str, Any], bool]:
+        if not refresh and self._live_netlist is not None:
+            return self._live_netlist, True
+        document = client.extract_netlist()
+        self._live_netlist = document
+        return document, False
 
     def _netlist_argument(
         self, client: ActiveDesignClient, values: dict[str, Any]
@@ -2132,10 +2634,88 @@ class CaptureMcpServer:
             return values["netlist"]
         if has_path:
             return load_netlist_document(values["netlist_path"])
-        return client.extract_netlist()
+        document, _from_cache = self._cached_live_netlist(
+            client, refresh=_refresh_argument(values, default=False)
+        )
+        return document
+
+    def _read_part_doc(
+        self,
+        client: ActiveDesignClient | None,
+        values: dict[str, Any],
+        *,
+        offline: bool,
+    ) -> dict[str, Any]:
+        model = _optional_text(values, "model")
+        refdes = _optional_text(values, "refdes")
+        path = _optional_text(values, "path")
+        if model and (refdes or path):
+            raise InvalidToolArguments("Pass model, or refdes/path, not both.")
+        if not model and not refdes and not path:
+            raise InvalidToolArguments("Pass model, refdes, or path.")
+        parts_dir = _optional_text(values, "parts_dir")
+        part_maps = _optional_string_list(values, "part_map")
+        if model:
+            return read_part_document(
+                model=model, parts_dir=parts_dir, part_maps=part_maps
+            )
+        if offline:
+            netlist = self._offline_netlist_source(values)
+        else:
+            assert client is not None
+            netlist = self._netlist_argument(client, values)
+        component = find_component(netlist, refdes=refdes, path=path)
+        return read_part_document(
+            model=_text_or_none(component.get("model")),
+            value=_text_or_none(component.get("value")),
+            path=_text_or_none(component.get("path")),
+            refdes=_text_or_none(component.get("refdes")),
+            parts_dir=parts_dir,
+            part_maps=part_maps,
+        )
+
+    def _offline_netlist_source(self, values: dict[str, Any]) -> dict[str, Any]:
+        has_dsn = values.get("dsn_path") is not None
+        has_path = values.get("netlist_path") is not None
+        if has_dsn == has_path:
+            raise InvalidToolArguments("Supply exactly one of dsn_path or netlist_path.")
+        if has_path:
+            return load_netlist_document(values["netlist_path"])
+        return self._offline().netlist({"dsn_path": values["dsn_path"]})
 
     def _call_offline(self, name: str, arguments: Any) -> dict[str, Any]:
         values = _validate_arguments_object(arguments)
+        if name == OFFLINE_READ_PART_DOC_TOOL["name"]:
+            _reject_unknown(
+                values,
+                {
+                    "dsn_path",
+                    "netlist_path",
+                    "refdes",
+                    "path",
+                    "model",
+                    "parts_dir",
+                    "part_map",
+                },
+            )
+            return self._read_part_doc(None, values, offline=True)
+        if name == OFFLINE_PARTS_CHECK_TOOL["name"]:
+            _reject_unknown(values, {"netlist_path", "parts_dir", "part_map"})
+            netlist = None
+            if values.get("netlist_path") is not None:
+                netlist = load_netlist_document(values["netlist_path"])
+            return check_part_library(
+                netlist=netlist,
+                parts_dir=_optional_text(values, "parts_dir"),
+                part_maps=_optional_string_list(values, "part_map"),
+            )
+        if name == OFFLINE_PARTS_AUDIT_TOOL["name"]:
+            _reject_unknown(values, {"dsn_path", "netlist_path", "parts_dir", "part_map"})
+            return audit_part_placeholders(
+                self._offline_netlist_source(values),
+                parts_dir=_optional_text(values, "parts_dir"),
+                part_maps=_optional_string_list(values, "part_map"),
+            )
         adapter = self._offline()
         if name == OFFLINE_BOM_READ_TOOL["name"]:
             _reject_unknown(values, {"dsn_path", "refdes", "property_names"})
@@ -2157,50 +2737,38 @@ class CaptureMcpServer:
             _reject_unknown(values, {"dsn_path", "output_path"})
             return adapter.netlist(values)
         if name == OFFLINE_NETLIST_DIFF_TOOL["name"]:
-            _reject_unknown(values, {"old_path", "new_path", "output_path"})
-            return adapter.netlist_diff(values)
+            _reject_unknown(values, {"old_path", "new_path", "output_path", "format"})
+            document = adapter.netlist_diff(
+                {key: value for key, value in values.items() if key != "format"}
+            )
+            return _present_document("diff", document, _format_argument(values))
         if name == OFFLINE_TRACE_TOOL["name"]:
-            _reject_unknown(
-                values,
-                {
-                    "dsn_path",
-                    "netlist_path",
-                    "start",
-                    "pin",
-                    "depth",
-                    "through",
-                    "until",
-                    "stop_refs",
-                    "auto_through",
-                    "allow_draft",
-                    "direction",
-                    "output_path",
-                    "save_netlist",
-                },
+            _reject_unknown(values, _OFFLINE_TRACE_KEYS)
+            document = adapter.trace(
+                {key: value for key, value in values.items() if key != "format"}
             )
-            return adapter.trace(values)
+            return _present_document("trace", document, _format_argument(values))
         if name == OFFLINE_SUBCKT_TOOL["name"]:
-            _reject_unknown(
-                values,
-                {
-                    "dsn_path",
-                    "netlist_path",
-                    "start",
-                    "pin",
-                    "depth",
-                    "through",
-                    "until",
-                    "name",
-                    "output_path",
-                },
-            )
+            _reject_unknown(values, (_OFFLINE_TRACE_KEYS - {"format"}) | {"name"})
             return adapter.subckt(values)
         if name == OFFLINE_PATTERNS_TOOL["name"]:
             _reject_unknown(
                 values,
-                {"patterns_command", "dsn_path", "netlist_path", "patterns_dir", "output_path"},
+                {
+                    "patterns_command",
+                    "dsn_path",
+                    "netlist_path",
+                    "patterns_dir",
+                    "output_path",
+                    "format",
+                },
             )
-            return adapter.patterns(values)
+            document = adapter.patterns(
+                {key: value for key, value in values.items() if key != "format"}
+            )
+            if values.get("patterns_command", "scan") == "scan":
+                return _present_document("scan", document, _format_argument(values))
+            return document
         raise ToolExecutionError(f"Unknown tool: {name}")
 
     @staticmethod

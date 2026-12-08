@@ -360,6 +360,31 @@ foreach ($relative in $vendorRelative) {
         Target = Join-Path $canonicalPythonTarget $relative
     }
 }
+foreach ($docName in @('netlist.md', 'part-docs.md', 'patterns.md')) {
+    $docSource = Join-Path $vendorRoot "docs\$docName"
+    if (-not (Test-Path -LiteralPath $docSource -PathType Leaf)) {
+        if ($script:SourceIsGitCheckout) {
+            Stop-Install 'capture-dsn-cli submodule is missing or out of sync. Run: git submodule update --init'
+        }
+        Stop-Install "vendored capture-dsn-cli is missing from this package (docs\$docName). Re-download the release ZIP."
+    }
+    $plan += [pscustomobject]@{
+        Source = $docSource
+        Target = Join-Path (Join-Path $canonicalPythonTarget 'docs') $docName
+    }
+}
+$skillRoot = Join-Path $SourceRoot 'skills\capture-circuit-analysis'
+if (-not (Test-Path -LiteralPath (Join-Path $skillRoot 'SKILL.md') -PathType Leaf)) {
+    Stop-Install 'capture-circuit-analysis skill is missing from this package (skills\capture-circuit-analysis\SKILL.md).'
+}
+foreach ($skillFile in @(Get-ChildItem -LiteralPath $skillRoot -Recurse -File -Force)) {
+    if ($skillFile.FullName -match '\\__pycache__\\' -or $skillFile.Extension -eq '.pyc') { continue }
+    $relative = $skillFile.FullName.Substring($skillRoot.Length).TrimStart('\')
+    $plan += [pscustomobject]@{
+        Source = $skillFile.FullName
+        Target = Join-Path (Join-Path $canonicalPythonTarget 'skills\capture-circuit-analysis') $relative
+    }
+}
 $runtimeFiles = @(Get-ChildItem -LiteralPath $canonicalRuntimeSource -Recurse -File -Force)
 foreach ($runtimeFile in $runtimeFiles) {
     $relative = $runtimeFile.FullName.Substring($canonicalRuntimeSource.Length).TrimStart('\')
